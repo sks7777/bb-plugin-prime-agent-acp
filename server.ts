@@ -85,7 +85,7 @@ export default async function plugin(bb: BbPluginApi) {
       supportsManualCompaction: true,
       supportsThreadArchive: true,
       supportsThreadRename: true,
-      fork: "none",
+      fork: "tip",
       permissionModes: ["accept-edits", "full"],
       // "minimal" is a valid prime-agent --thinking level but bb's
       // PluginProviderReasoningLevel union has no such member (0.4.84), so it
