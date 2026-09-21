@@ -78,6 +78,15 @@ export default async function plugin(bb: BbPluginApi) {
     },
     experimental_visibility: "installed",
     models: { scope: "host" },
+    // prime-agent reads its own slash commands from flat `*.md` prompt files
+    // under the agent dir; bb lists them in the composer beside its skills.
+    // Extension commands live outside any fixed path, so the host resolver
+    // (see host.ts) adds them per workspace.
+    experimental_nativeCommandRoots: {
+      user: [".prime/agent/prompts"],
+      project: [],
+    },
+    experimental_resolvesNativeRoots: true,
     maintenance: { health: true, usage: false, installation: false },
     capabilities: {
       supportsServiceTier: false,
