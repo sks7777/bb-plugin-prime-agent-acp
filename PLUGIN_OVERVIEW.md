@@ -11,6 +11,9 @@ natively in bb.
   live token count while it runs.
 - The plugin stores goal state (objective, status, token budget, tokens used)
   as thread state, and goal transitions appear as timeline items.
+- The active plan-code mode (`/plan`, `/code`, `/dbg`, `/exit`) is stored as
+  thread state and mode changes appear as timeline items, so the chat always
+  shows which mode is active (and plan execution progress, `n/m`).
 - Harness refinements, context compaction, and agent-to-agent message
   deliveries surface as timeline items instead of being dropped.
 

@@ -2,7 +2,7 @@
 // VENDORED FILE -- DO NOT EDIT BY HAND.
 // Source: @get-bb/plugin-sdk@0.4.84 dist/provider-bridge-acp.js
 //         + prime-agent ACP dialect injected by scripts/apply-dialect.py
-// Generated: 2026-09-17
+// Generated: 2026-09-22
 // Re-generate after an SDK bump: see the header in scripts/apply-dialect.py
 // ============================================================================
 
@@ -4971,6 +4971,8 @@ var OPENCODE_ACP_DIALECT = {
 //   agentMessage -> extension item "prime-agent-acp/agent-message"
 //   autonomous   -> extension.state "prime-agent-acp/autonomous" plus an item
 //                   whenever the counters or gate state change
+//   planCode     -> extension.state "prime-agent-acp/mode" plus transition items
+//                   (entered/exited mode, plan execution progress)
 //   quiescence   -> remainingAutonomousContinuations folds into the autonomous
 //                   payload; outstandingSubagents is 0 wherever prime-agent
 //                   publishes it because settlement waits for children
@@ -5003,6 +5005,7 @@ var PRIME_AGENT_SUBAGENT_ITEM_KEY_PREFIX = "prime-agent-subagent-";
 var PRIME_AGENT_REFINEMENT_EXTENSION_KIND = "prime-agent-acp/refinement";
 var PRIME_AGENT_AGENT_MESSAGE_EXTENSION_KIND = "prime-agent-acp/agent-message";
 var PRIME_AGENT_AUTONOMOUS_EXTENSION_KIND = "prime-agent-acp/autonomous";
+var PRIME_AGENT_MODE_EXTENSION_KIND = "prime-agent-acp/mode";
 var PRIME_AGENT_CWD_EXTENSION_KIND = "prime-agent-acp/cwd";
 
 function primeAgentIsRecord(value) {
@@ -5024,6 +5027,11 @@ var primeAgentDelegationStateByThread = /* @__PURE__ */ new Map();
 // re-sends the autonomous meta on every turn-end and terminal envelope, so the
 // item only re-emits when the counters or gate state actually change.
 var primeAgentAutonomousStateByThread = /* @__PURE__ */ new Map();
+
+// Plan-code mode state, last emitted signature per thread: the mode rides every
+// completion update, so the state item only re-emits when the mode actually
+// changed. prime-agent clears the mode by publishing a payload without a mode.
+var primeAgentModeStateByThread = /* @__PURE__ */ new Map();
 
 // cwd mismatches arrive on the session/new response, before any turn exists to
 // attach an item to. Stash and flush on the first session info update that
@@ -5111,7 +5119,7 @@ function primeAgentSessionInfoActions(update, context) {
   }
   const actions = [];
   const threadId = primeAgentIsRecord(context) && typeof context.threadId === "string" ? context.threadId : "";
-  const hasTurnContent = namespaced.subagents !== void 0 || namespaced.compaction !== void 0 || namespaced.goal !== void 0 || namespaced.refinement !== void 0 || namespaced.agentMessage !== void 0 || namespaced.autonomous !== void 0 || namespaced.quiescence !== void 0;
+  const hasTurnContent = namespaced.subagents !== void 0 || namespaced.compaction !== void 0 || namespaced.goal !== void 0 || namespaced.refinement !== void 0 || namespaced.agentMessage !== void 0 || namespaced.autonomous !== void 0 || namespaced.quiescence !== void 0 || namespaced.planCode !== void 0;
   const pendingCwd = threadId.length > 0 ? primeAgentPendingCwdByThread.get(threadId) : void 0;
   if (pendingCwd && hasTurnContent) {
     primeAgentPendingCwdByThread.delete(threadId);
@@ -5278,6 +5286,67 @@ function primeAgentSessionInfoActions(update, context) {
         detail: gateFailure ?? limitReason ?? `${counts} · ${primeAgentCompactTokens(tokensUsed)}`,
         payload
       });
+    }
+  }
+  if (primeAgentIsRecord(namespaced.planCode)) {
+    const planCode = namespaced.planCode;
+    const mode = planCode.mode === "plan" || planCode.mode === "code" || planCode.mode === "debug" ? planCode.mode : void 0;
+    const executing = planCode.executing === true;
+    const todos = Array.isArray(planCode.todos) ? planCode.todos.filter((todo) => primeAgentIsRecord(todo) && typeof todo.step === "number" && typeof todo.text === "string" && typeof todo.completed === "boolean") : [];
+    const completedSteps = todos.filter((todo) => todo.completed).length;
+    const totalSteps = todos.length;
+    const payload = mode === void 0 ? null : {
+      mode,
+      executing,
+      completedSteps,
+      totalSteps
+    };
+    const signature = JSON.stringify(payload);
+    const previousSignature = primeAgentModeStateByThread.get(threadId);
+    if (previousSignature !== signature) {
+      primeAgentModeStateByThread.set(threadId, signature);
+      actions.push({ op: "modeState", payload });
+      // Transition row: entering/leaving a mode and plan progress changes are
+      // worth a row; identical repeats are already deduped by the signature.
+      const previousPayload = previousSignature === void 0 ? null : JSON.parse(previousSignature);
+      const previousMode = primeAgentIsRecord(previousPayload) ? previousPayload.mode : void 0;
+      const progress = totalSteps > 0 ? `${completedSteps}/${totalSteps}` : void 0;
+      if (mode === void 0) {
+        if (previousMode !== void 0) {
+          actions.push({
+            op: "info",
+            key: `prime-agent-mode-${threadId}`,
+            kind: PRIME_AGENT_MODE_EXTENSION_KIND,
+            status: "completed",
+            pendingLabel: "Changing mode",
+            completedLabel: "Exited mode",
+            icon: "RotateCcw",
+            payload: { transition: "exited" }
+          });
+        }
+      } else if (previousMode !== mode) {
+        actions.push({
+          op: "info",
+          key: `prime-agent-mode-${threadId}`,
+          kind: PRIME_AGENT_MODE_EXTENSION_KIND,
+          status: "completed",
+          pendingLabel: "Changing mode",
+          completedLabel: mode === "plan" ? "Entered plan mode" : mode === "code" ? "Entered code mode" : "Entered debug mode",
+          icon: mode === "plan" ? "Beaker" : mode === "code" ? "Code" : "Bug",
+          payload: { transition: "entered", mode }
+        });
+      } else if (executing && progress !== void 0) {
+        actions.push({
+          op: "info",
+          key: `prime-agent-mode-${threadId}`,
+          kind: PRIME_AGENT_MODE_EXTENSION_KIND,
+          status: "completed",
+          pendingLabel: "Executing plan",
+          completedLabel: `Executing plan ${progress}`,
+          icon: "Repeat",
+          payload: { transition: "progress", mode, detail: progress }
+        });
+      }
     }
   }
   if (primeAgentIsRecord(namespaced.refinement)) {
@@ -6561,6 +6630,12 @@ function createAcpDeltaTranslator(options = {}) {
             sessionInfoDeltas.push({
               kind: "extension.state",
               extensionKind: PRIME_AGENT_AUTONOMOUS_EXTENSION_KIND,
+              payload: sessionInfoAction.payload
+            });
+          } else if (sessionInfoAction.op === "modeState") {
+            sessionInfoDeltas.push({
+              kind: "extension.state",
+              extensionKind: PRIME_AGENT_MODE_EXTENSION_KIND,
               payload: sessionInfoAction.payload
             });
           } else if (sessionInfoAction.op === "info") {

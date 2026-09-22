@@ -136,6 +136,12 @@ SESSION_INFO_CASE = """      case "session_info_update": {
               extensionKind: PRIME_AGENT_AUTONOMOUS_EXTENSION_KIND,
               payload: sessionInfoAction.payload
             });
+          } else if (sessionInfoAction.op === "modeState") {
+            sessionInfoDeltas.push({
+              kind: "extension.state",
+              extensionKind: PRIME_AGENT_MODE_EXTENSION_KIND,
+              payload: sessionInfoAction.payload
+            });
           } else if (sessionInfoAction.op === "info") {
             const infoPresentation = {
               label: { pending: sessionInfoAction.pendingLabel, completed: sessionInfoAction.completedLabel },

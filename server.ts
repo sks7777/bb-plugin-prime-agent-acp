@@ -75,6 +75,7 @@ export default async function plugin(bb: BbPluginApi) {
         "Prime Agent session expired or needs re-authentication. Check your API keys with `prime-agent`.",
       installUrl: "https://app.primeintellect.ai/prime-agent/install.sh",
       iconTint: { light: "#9333EA", dark: "#C084FC" },
+      planModeCopy: "Prime Agent will plan read-only: edit is disabled and dangerous commands are blocked.",
     },
     experimental_visibility: "installed",
     models: { scope: "host" },
@@ -101,7 +102,10 @@ export default async function plugin(bb: BbPluginApi) {
       // cannot be declared here until bb extends the vocabulary.
       reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
     },
-    composerActions: [],
+    // "plan" gives the composer's native Plan Mode toggle: selecting it inserts
+    // a "/plan" command mention; the server derives promptMode:"plan" and the
+    // mention text reaches prime-agent, which executes the extension command.
+    composerActions: ["plan"],
     // Extension kinds the prime-agent dialect emits (see
     // dialect/prime-agent-dialect.js). The server validates payloads against
     // these schemas at ingest and persists a provider/unhandled on a miss.
@@ -130,6 +134,23 @@ export default async function plugin(bb: BbPluginApi) {
           tokenBudget: z.number().nullable(),
           tokensUsed: z.number(),
           timeUsedSeconds: z.number(),
+        }),
+      },
+      // Active plan-code extension mode (mirrors prime-agent's persisted
+      // "plan-code-mode" session entry; latest snapshot wins).
+      mode: {
+        state: z
+          .object({
+            mode: z.enum(["plan", "code", "debug"]).nullable(),
+            executing: z.boolean().nullable(),
+            completedSteps: z.number().int().nullable(),
+            totalSteps: z.number().int().nullable(),
+          })
+          .nullable(),
+        item: z.object({
+          transition: z.enum(["entered", "exited", "progress"]),
+          mode: z.string().optional(),
+          detail: z.string().optional(),
         }),
       },
       refinement: {
