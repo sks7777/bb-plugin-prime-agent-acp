@@ -2,7 +2,7 @@
 // VENDORED FILE -- DO NOT EDIT BY HAND.
 // Source: @get-bb/plugin-sdk@0.4.84 dist/provider-bridge-acp.js
 //         + prime-agent ACP dialect injected by scripts/apply-dialect.py
-// Generated: 2026-09-22
+// Generated: 2026-09-24
 // Re-generate after an SDK bump: see the header in scripts/apply-dialect.py
 // ============================================================================
 
@@ -5007,6 +5007,7 @@ var PRIME_AGENT_AGENT_MESSAGE_EXTENSION_KIND = "prime-agent-acp/agent-message";
 var PRIME_AGENT_AUTONOMOUS_EXTENSION_KIND = "prime-agent-acp/autonomous";
 var PRIME_AGENT_MODE_EXTENSION_KIND = "prime-agent-acp/mode";
 var PRIME_AGENT_CWD_EXTENSION_KIND = "prime-agent-acp/cwd";
+var PRIME_AGENT_AUTO_RETRY_EXTENSION_KIND = "prime-agent-acp/auto-retry";
 
 function primeAgentIsRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -5348,6 +5349,41 @@ function primeAgentSessionInfoActions(update, context) {
         });
       }
     }
+  }
+  if (primeAgentIsRecord(namespaced.autoRetry)) {
+    const retry = namespaced.autoRetry;
+    const phase = retry.phase === "waiting" ? "waiting" : retry.phase === "recovered" ? "recovered" : "exhausted";
+    const reasonText = typeof retry.reason === "string" && retry.reason.length > 0 ? retry.reason : "provider error";
+    const attemptText = typeof retry.attempt === "number" ? ` (attempt ${retry.attempt}${typeof retry.maxAttempts === "number" ? `/${retry.maxAttempts}` : ""})` : "";
+    const waitText = typeof retry.delayMs === "number" && retry.delayMs > 0 ? `, next in ${Math.round(retry.delayMs / 1000)}s` : "";
+    const detail = typeof retry.errorMessage === "string" && retry.errorMessage.length > 0 ? retry.errorMessage : void 0;
+    const labels = phase === "waiting"
+      ? { pendingLabel: `Retrying provider${attemptText}`, completedLabel: `Retrying provider${attemptText}` }
+      : phase === "recovered"
+        ? { pendingLabel: "Provider recovered", completedLabel: "Provider recovered" }
+        : { pendingLabel: "Provider retries exhausted", completedLabel: "Provider retries exhausted" };
+    const restored = typeof retry.restoredModel === "string" ? ` (restored ${retry.restoredModel})` : "";
+    actions.push({
+      op: "info",
+      key: `prime-agent-auto-retry-${threadId}`,
+      kind: PRIME_AGENT_AUTO_RETRY_EXTENSION_KIND,
+      status: phase === "exhausted" ? "failed" : "completed",
+      pendingLabel: labels.pendingLabel,
+      completedLabel: `${labels.completedLabel}${restored}`,
+      icon: phase === "waiting" ? "RefreshCw" : phase === "recovered" ? "Check" : "CircleAlert",
+      title: detail ? `${reasonText}: ${detail}` : `${reasonText}${waitText}`,
+      detail,
+      payload: {
+        phase,
+        ...(typeof retry.attempt === "number" ? { attempt: retry.attempt } : {}),
+        ...(typeof retry.maxAttempts === "number" ? { maxAttempts: retry.maxAttempts } : {}),
+        ...(typeof retry.delayMs === "number" ? { delayMs: retry.delayMs } : {}),
+        ...(typeof retry.reason === "string" ? { reason: retry.reason } : {}),
+        ...(typeof retry.backupModel === "string" ? { backupModel: retry.backupModel } : {}),
+        ...(typeof retry.restoredModel === "string" ? { restoredModel: retry.restoredModel } : {}),
+        ...(detail ? { errorMessage: detail } : {})
+      }
+    });
   }
   if (primeAgentIsRecord(namespaced.refinement)) {
     const refinement = namespaced.refinement;

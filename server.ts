@@ -168,6 +168,20 @@ export default async function plugin(bb: BbPluginApi) {
           toolCallId: z.string().optional(),
         }),
       },
+      // Provider auto-retry / daemon-restart recovery (PRIME-16): surfaces the
+      // otherwise invisible retry wait in the timeline.
+      "auto-retry": {
+        item: z.object({
+          phase: z.enum(["waiting", "recovered", "exhausted"]),
+          attempt: z.number().optional(),
+          maxAttempts: z.number().optional(),
+          delayMs: z.number().optional(),
+          reason: z.string().optional(),
+          backupModel: z.string().optional(),
+          restoredModel: z.string().optional(),
+          errorMessage: z.string().optional(),
+        }),
+      },
     },
     experimental_bridgeOptions: {
       // Resolve the dialect by id (also matched by launcher basename as a
@@ -181,9 +195,13 @@ export default async function plugin(bb: BbPluginApi) {
         modelCli: {
           // prime-agent 0.9+ removed --list-models; the catalog command is
           // `prime-agent model list`.
+          // primaryModels is required by the vendored bridge schema (0.4.84):
+          // an empty array keeps the whole catalog in the picker instead of
+          // collapsing it to the primary entry (the rest lands in
+          // selectedOnlyModels / "More models").
           listArgs: ["model", "list"],
           selectFlag: "--model",
-          primaryModels: ["openrouter/minimax/minimax-m3:free"],
+          primaryModels: [],
         },
         reasoningCli: {
           flag: "--thinking",
