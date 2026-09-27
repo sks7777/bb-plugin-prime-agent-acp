@@ -71,6 +71,43 @@ bb prime-agent install --yes
 bb prime-agent models
 ```
 
+## Attaching an existing prime-agent session to a bb thread (PRIME-25)
+
+Work in prime-agent (terminal or TUI), then hand the session to a bb thread —
+the agent keeps its full in-agent history and bb shows the past conversation
+in the thread timeline.
+
+```bash
+# Attach to a NEW bb thread (branched copy of the session; any bb project)
+bb prime-agent attach --session ~/.prime/agent/sessions/<id>.jsonl \
+  --project <proj_id> [--title ...] [--prompt "..."]
+
+# Attach to an EXISTING bb thread; applies on the thread's next turn
+bb prime-agent attach --session <file-or-id> --thread <thread-id> [--prompt "..."]
+
+# Same-session binding (no branched copy): the thread continues the exact
+# session id; requires the thread to run in the session workspace. Stop
+# using the session in prime-agent after a load attach.
+bb prime-agent attach --session <file-or-id> --thread <thread-id> --mode load
+```
+
+Semantics and limits:
+
+- Default mode is `fork`: the thread runs a branched copy (parentSession link)
+  of the source session; the prime-agent session itself stays untouched.
+- The thread workspace must match the session workspace (`sameCwd`), so for
+  new threads the CLI spawns the thread in the session workspace as an
+  unmanaged environment. Attaching to an existing bb thread in another
+  worktree needs the foreign-cwd fork opt-in (`allowForeignCwd` in
+  prime-agent's `session/fork`, sent by the bridge) — it must be present in
+  the deployed prime-agent build.
+- Inside prime-agent, run `/bb-attach` (extension installed to
+  `~/.prime/agent/extensions/bb-attach.ts`) — it wraps this CLI with the
+  current session file.
+- The pending attach lives in `<bb-data>/plugins/prime-agent-acp/bridge-data/
+  pending-attach.json` for a limited time (10 min keyed, 90 s unkeyed) and is
+  consumed by the first matching thread start/resume.
+
 
 ## Troubleshooting
 

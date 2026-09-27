@@ -138,11 +138,13 @@ export default experimental_defineHostEntry({
       const agentDir = resolvePrimeAgentDir();
       const promptsDir = path.join(agentDir, "prompts");
 
-      const commands: unknown[] = (await readPromptNames(promptsDir)).map((name) => ({
-        origin: "user",
-        path: path.join(promptsDir, `${name}.md`),
-        shape: "command-file",
-      }));
+      const commands = (await readPromptNames(promptsDir)).map(
+        (name): { origin: "user"; path: string; shape: "command-file" } => ({
+          origin: "user",
+          path: path.join(promptsDir, `${name}.md`),
+          shape: "command-file",
+        }),
+      );
 
       const extensionCommands = await readExtensionCommands(path.join(agentDir, "extensions"));
       const generatedDir = path.join(context.experimental_paths.dataDir, "extension-commands");

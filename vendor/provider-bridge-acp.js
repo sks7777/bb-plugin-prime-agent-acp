@@ -2,7 +2,7 @@
 // VENDORED FILE -- DO NOT EDIT BY HAND.
 // Source: @get-bb/plugin-sdk@0.4.84 dist/provider-bridge-acp.js
 //         + prime-agent ACP dialect injected by scripts/apply-dialect.py
-// Generated: 2026-09-24
+// Generated: 2026-09-27
 // Re-generate after an SDK bump: see the header in scripts/apply-dialect.py
 // ============================================================================
 
@@ -9492,6 +9492,276 @@ setInterval(() => {
   }
 }, 60 * 1000).unref();
 
+
+// ============================================================================
+// PRIME_AGENT_ATTACH (injected by scripts/apply-dialect.py; PRIME-25)
+// Attaches an existing prime-agent session (created outside bb, e.g. in the
+// terminal) to a bb thread. The plugin CLI (`bb prime-agent attach`) writes a
+// pending-attach record plus an acp-session-registry.json entry; the bridge
+// consumes the record on the matching thread/start or thread/resume and
+// rewrites the session request: mode "load" sends session/load with the
+// recorded ACP session id (same session id; the thread cwd must match),
+// mode "fork" sends session/fork (branched copy; any cwd). After the session
+// is established the bridge replays the source session history into the bb
+// timeline as one synthetic turn.
+// ============================================================================
+
+var primeAgentBridgeDataDir;
+var PRIME_AGENT_ATTACH_RECORD_VERSION = 1;
+var PRIME_AGENT_ATTACH_DEFAULT_TTL_MS = 10 * 60 * 1000;
+var PRIME_AGENT_ATTACH_UNKEYED_TTL_MS = 90 * 1000;
+var PRIME_AGENT_REPLAY_MAX_DELTAS = 400;
+var PRIME_AGENT_REPLAY_MAX_TOTAL_CHARS = 400 * 1024;
+var PRIME_AGENT_REPLAY_MAX_TEXT_CHARS = 8000;
+
+function primeAgentAttachStoreDir() {
+  if (primeAgentBridgeDataDir !== void 0 && primeAgentBridgeDataDir !== "") {
+    return primeAgentBridgeDataDir;
+  }
+  return path2.join(os.homedir(), ".bb", "plugins", "prime-agent-acp", "bridge-data");
+}
+
+function primeAgentPendingAttachPath() {
+  return path2.join(primeAgentAttachStoreDir(), "pending-attach.json");
+}
+
+async function primeAgentConsumePendingAttach() {
+  try {
+    await fs.rm(primeAgentPendingAttachPath(), { force: true });
+  } catch {
+  }
+}
+
+async function primeAgentReadPendingAttach() {
+  try {
+    const parsed = JSON.parse(await fs.readFile(primeAgentPendingAttachPath(), "utf8"));
+    if (!primeAgentIsRecord(parsed) || parsed.version !== PRIME_AGENT_ATTACH_RECORD_VERSION) {
+      return void 0;
+    }
+    return parsed;
+  } catch {
+    return void 0;
+  }
+}
+
+async function primeAgentResolveAttachRequest(args) {
+  if (args.method === "thread/fork") {
+    return void 0;
+  }
+  const record = await primeAgentReadPendingAttach();
+  if (record === void 0) {
+    return void 0;
+  }
+  if (typeof record.acpSessionId !== "string" || record.acpSessionId === "") {
+    return void 0;
+  }
+  const unkeyed = record.threadId === void 0 || record.threadId === null;
+  if (!unkeyed && record.threadId !== args.threadId) {
+    return void 0;
+  }
+  if (typeof record.createdAt !== "number") {
+    return void 0;
+  }
+  const ttl = unkeyed ? PRIME_AGENT_ATTACH_UNKEYED_TTL_MS : typeof record.ttlMs === "number" ? record.ttlMs : PRIME_AGENT_ATTACH_DEFAULT_TTL_MS;
+  if (Date.now() - record.createdAt > ttl) {
+    await primeAgentConsumePendingAttach();
+    return void 0;
+  }
+  const recordCwd = typeof record.cwd === "string" && record.cwd !== "" ? record.cwd : void 0;
+  if (record.mode === "load" && recordCwd !== void 0 && recordCwd !== args.cwd) {
+    // session/load rejects a registered session whose cwd differs from the
+    // request cwd; leave the record for a thread that runs in the session
+    // workspace instead of degrading silently.
+    return void 0;
+  }
+  if (unkeyed && args.method !== "thread/start") {
+    return void 0;
+  }
+  await primeAgentConsumePendingAttach();
+  if (record.mode === "fork") {
+    return {
+      kind: "fork",
+      params: args.sessionParams,
+      sourceProviderThreadId: record.acpSessionId,
+      primeAgentAttach: record
+    };
+  }
+  return {
+    kind: "resume",
+    params: args.sessionParams,
+    resumeProviderThreadId: record.acpSessionId,
+    primeAgentAttach: record
+  };
+}
+
+function primeAgentDescribeAttachError(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function primeAgentReplayClip(text, maxChars) {
+  if (typeof text !== "string") {
+    return "";
+  }
+  return text.length > maxChars ? `${text.slice(0, maxChars)} \u2026[truncated]` : text;
+}
+
+async function primeAgentReadSessionChain(sessionFile) {
+  const raw = await fs.readFile(sessionFile, "utf8");
+  const byId = new Map();
+  const order = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") {
+      continue;
+    }
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!primeAgentIsRecord(entry) || typeof entry.id !== "string") {
+      continue;
+    }
+    byId.set(entry.id, entry);
+    order.push(entry);
+  }
+  const referenced = new Set();
+  for (const entry of byId.values()) {
+    if (typeof entry.parentId === "string") {
+      referenced.add(entry.parentId);
+    }
+  }
+  let leaf;
+  for (let i = order.length - 1; i >= 0; i--) {
+    const entry = order[i];
+    if (entry.type !== "message" || referenced.has(entry.id)) {
+      continue;
+    }
+    leaf = entry;
+    break;
+  }
+  if (leaf === void 0) {
+    return [];
+  }
+  const chain = [];
+  let cursor = leaf;
+  while (cursor !== void 0) {
+    chain.push(cursor);
+    const parentId = typeof cursor.parentId === "string" ? cursor.parentId : void 0;
+    cursor = parentId !== void 0 ? byId.get(parentId) : void 0;
+  }
+  chain.reverse();
+  return chain;
+}
+
+function primeAgentExtensionItemDeltas(key, payload) {
+  const item = {
+    type: "extension",
+    kind: "prime-agent-acp/history",
+    payload
+  };
+  const presentation = {
+    label: { pending: "Session history", completed: "Session history" },
+    icon: { glyph: payload.role === "user" ? "UserRound" : "MessageSquare" }
+  };
+  return [
+    { kind: "item.open", key: { providerItemId: key }, item, presentation },
+    { kind: "item.close", key: { providerItemId: key }, status: "completed", item, presentation }
+  ];
+}
+
+async function primeAgentEmitHistoryReplay(session, record) {
+  const bbThreadId = session.bbThreadId;
+  const sessionFile = typeof record.sessionFile === "string" ? record.sessionFile : void 0;
+  if (sessionFile === void 0 || sessionFile === "" || !existsSync(sessionFile)) {
+    sendNotification(BRIDGE_NOTIFICATION_METHODS.error, {
+      threadId: bbThreadId,
+      message: "prime-agent attach: source session file not found; history replay skipped."
+    });
+    return;
+  }
+  const chain = await primeAgentReadSessionChain(sessionFile);
+  const toolResultsById = new Map();
+  for (const entry of chain) {
+    if (entry.type !== "message" || !primeAgentIsRecord(entry.message)) continue;
+    if (entry.message.role === "toolResult" && typeof entry.message.toolCallId === "string") {
+      toolResultsById.set(entry.message.toolCallId, entry.message);
+    }
+  }
+  const deltas = [{ kind: "turn.open" }];
+  let totalChars = 0;
+  let index = 0;
+  const stop = () => deltas.length >= PRIME_AGENT_REPLAY_MAX_DELTAS || totalChars >= PRIME_AGENT_REPLAY_MAX_TOTAL_CHARS;
+  for (const entry of chain) {
+    if (stop()) break;
+    if (entry.type !== "message" || !primeAgentIsRecord(entry.message)) continue;
+    const message = entry.message;
+    const content = Array.isArray(message.content) ? message.content : [];
+    if (message.role === "user") {
+      const text = content.filter((part) => primeAgentIsRecord(part) && part.type === "text").map((part) => typeof part.text === "string" ? part.text : "").join("\n").trim();
+      if (text === "") continue;
+      const clipped = primeAgentReplayClip(text, PRIME_AGENT_REPLAY_MAX_TEXT_CHARS);
+      totalChars += clipped.length;
+      index += 1;
+      deltas.push(...primeAgentExtensionItemDeltas(`prime-hist-${index}`, { role: "user", text: clipped }));
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    for (const part of content) {
+      if (stop()) break;
+      if (!primeAgentIsRecord(part)) continue;
+      if (part.type === "thinking" && typeof part.thinking === "string" && part.thinking.trim() !== "") {
+        const clipped = primeAgentReplayClip(part.thinking, PRIME_AGENT_REPLAY_MAX_TEXT_CHARS);
+        totalChars += clipped.length;
+        index += 1;
+        const item = { type: "reasoning", summary: [], content: [clipped] };
+        deltas.push({ kind: "item.open", key: { providerItemId: `prime-hist-${index}-think` }, item });
+        deltas.push({ kind: "item.close", key: { providerItemId: `prime-hist-${index}-think` }, status: "completed", item });
+        continue;
+      }
+      if (part.type === "text" && typeof part.text === "string" && part.text.trim() !== "") {
+        const clipped = primeAgentReplayClip(part.text, PRIME_AGENT_REPLAY_MAX_TEXT_CHARS);
+        totalChars += clipped.length;
+        index += 1;
+        deltas.push({
+          kind: "item.textDelta",
+          key: { channel: `prime-hist-${index}` },
+          channel: "agentMessage",
+          text: clipped
+        });
+        deltas.push({
+          kind: "item.textClose",
+          key: { channel: `prime-hist-${index}` },
+          channel: "agentMessage"
+        });
+        continue;
+      }
+      if (part.type === "toolCall" && typeof part.id === "string") {
+        const resultMessage = toolResultsById.get(part.id);
+        const resultText = resultMessage && Array.isArray(resultMessage.content) ? resultMessage.content.filter((candidate) => primeAgentIsRecord(candidate) && candidate.type === "text").map((candidate) => typeof candidate.text === "string" ? candidate.text : "").join("\n").trim() : "";
+        index += 1;
+        const item = {
+          type: "tool",
+          tool: typeof part.name === "string" && part.name !== "" ? part.name : "tool",
+          ...(primeAgentIsRecord(part.arguments) ? { args: part.arguments } : {}),
+          ...(resultText !== "" ? { result: primeAgentReplayClip(resultText, PRIME_AGENT_REPLAY_MAX_TEXT_CHARS) } : {})
+        };
+        deltas.push({ kind: "item.open", key: { providerItemId: `prime-hist-${index}-tool` }, item });
+        deltas.push({
+          kind: "item.close",
+          key: { providerItemId: `prime-hist-${index}-tool` },
+          status: resultMessage !== void 0 ? "completed" : "interrupted",
+          item
+        });
+      }
+    }
+  }
+  deltas.push({ kind: "turn.boundary", status: "completed", claimIfIdle: true });
+  for (let i = 0; i < deltas.length; i += 100) {
+    sendThreadDeltas(bbThreadId, deltas.slice(i, i + 100));
+  }
+}
 async function startAgentSession(request) {
   const params = request.params;
   const bbThreadId = params.threadId;
@@ -9661,7 +9931,12 @@ async function startAgentSession(request) {
         params: {
           sessionId: request.sourceProviderThreadId,
           cwd: params.cwd,
-          mcpServers
+          mcpServers,
+          // PRIME-25: attach forks may cross workspaces; prime-agent gates the
+          // foreign-cwd fork behind this explicit _meta opt-in.
+          ...(request.primeAgentAttach !== void 0
+            ? { _meta: { "ai.primeintellect.prime-agent": { allowForeignCwd: true } } }
+            : {})
         },
         resultSchema: acpSessionForkResultSchema
       });
@@ -9766,6 +10041,16 @@ async function startAgentSession(request) {
       emitForSession(session, deferred.method, deferred.params);
     }
     deferredEmits.length = 0;
+    if (request.primeAgentAttach !== void 0) {
+      try {
+        await primeAgentEmitHistoryReplay(session, request.primeAgentAttach);
+      } catch (error) {
+        process.stderr.write(
+          `acp bridge: attach history replay failed: ${primeAgentDescribeAttachError(error)}
+`
+        );
+      }
+    }
     return session;
   } catch (error) {
     session.stopping = true;
@@ -10300,8 +10585,14 @@ async function handleRequest2(request) {
         providerLabel: launchSpec.displayName,
         threadId: params.threadId
       });
+      const primeAgentAttachRequest = await primeAgentResolveAttachRequest({
+        method: request.method,
+        threadId: params.threadId,
+        cwd: params.cwd,
+        sessionParams
+      });
       const session = await startAgentSession(
-        request.method === "thread/resume" ? {
+        primeAgentAttachRequest ?? (request.method === "thread/resume" ? {
           kind: "resume",
           params: sessionParams,
           resumeProviderThreadId: request.params.providerThreadId
@@ -10309,7 +10600,7 @@ async function handleRequest2(request) {
           kind: "fork",
           params: sessionParams,
           sourceProviderThreadId: request.params.sourceProviderThreadId
-        } : { kind: "start", params: sessionParams }
+        } : { kind: "start", params: sessionParams })
       );
       sendResult(request.id, {
         providerThreadId: session.providerThreadId,
@@ -10472,6 +10763,9 @@ if (process.argv.includes("--mcp-stdio")) {
 }
 var experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
+  start: (context) => {
+    primeAgentBridgeDataDir = primeAgentIsRecord(context) && typeof context.dataDir === "string" && context.dataDir !== "" ? context.dataDir : void 0;
+  },
   onClose: () => {
     void stopAllSessions().finally(() => {
       process.exit(0);

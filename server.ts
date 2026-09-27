@@ -1,9 +1,13 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { chmodSync, copyFileSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { type BbPluginApi } from "@get-bb/plugin-sdk";
+import { type BbPluginApi, type PluginCliResult } from "@get-bb/plugin-sdk";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,6 +63,387 @@ async function resolvePrimeAgentBinary(): Promise<string | null> {
     return stdout.split(/\r?\n/u)[0]?.trim() ?? null;
   } catch {
     return null;
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// PRIME-25: attach an existing prime-agent session to a bb thread.
+// The CLI writes an acp-session-registry.json entry (the same registry
+// prime-agent's session/fork resolves) plus a pending-attach record that the
+// vendored bridge consumes on the matching thread/start or thread/resume.
+// ---------------------------------------------------------------------------
+
+const ACP_SESSION_REGISTRY_FILENAME = "acp-session-registry.json";
+const ACP_SESSION_REGISTRY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const PRIME_AGENT_ATTACH_RECORD_VERSION = 1;
+const PRIME_AGENT_ATTACH_KEYED_TTL_MS = 10 * 60 * 1000;
+const PRIME_AGENT_ATTACH_UNKEYED_TTL_MS = 90 * 1000;
+const PRIME_AGENT_ATTACH_IDLE_PROMPT =
+  "Session attached from prime-agent. Do not start any work: briefly confirm in one line that you have the prior context.";
+
+interface AcpSessionRegistryEntry {
+  runtimeSessionId: string | null;
+  sessionFile: string | null;
+  cwd: string;
+  createdAt: number;
+}
+
+interface PendingAttachRecord {
+  version: 1;
+  threadId: string | null;
+  acpSessionId: string;
+  sessionFile: string;
+  cwd: string | null;
+  mode: "fork" | "load";
+  createdAt: number;
+  ttlMs: number;
+}
+
+interface PrimeAgentSessionHeader {
+  runtimeSessionId: string;
+  cwd: string | null;
+}
+
+type SpawnEnvironment =
+  | { type: "reuse"; environmentId: string }
+  | {
+      type: "host";
+      workspace: { type: "unmanaged"; path: string };
+      hostId?: string;
+    }
+  | { type: "project-default" };
+
+function resolvePrimeAgentDir(): string {
+  const configured = process.env["PI_CODING_AGENT_DIR"]?.trim();
+  if (configured !== undefined && configured.length > 0) return configured;
+  return path.join(homedir(), ".prime", "agent");
+}
+
+function expandTilde(value: string): string {
+  if (value === "~") return homedir();
+  if (value.startsWith("~/")) return path.join(homedir(), value.slice(2));
+  return value;
+}
+
+function readPrimeAgentFlag(argv: string[], flag: string): string | undefined {
+  const index = argv.indexOf(flag);
+  return index >= 0 ? argv[index + 1] : undefined;
+}
+
+async function readPrimeAgentSessionHeader(
+  sessionFile: string,
+): Promise<PrimeAgentSessionHeader> {
+  const handle = await open(sessionFile, "r");
+  try {
+    const chunk = Buffer.alloc(65536);
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, 0);
+    const firstLine = chunk
+      .subarray(0, bytesRead)
+      .toString("utf8")
+      .split("\n")[0]
+      ?.trim();
+    if (firstLine === undefined || firstLine === "") {
+      throw new Error("session file is empty");
+    }
+    const header = JSON.parse(firstLine) as Record<string, unknown>;
+    if (header["type"] !== "session" || typeof header["id"] !== "string") {
+      throw new Error("not a prime-agent session file (missing session header)");
+    }
+    return {
+      runtimeSessionId: header["id"],
+      cwd: typeof header["cwd"] === "string" ? header.cwd : null,
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readAcpSessionRegistry(
+  registryPath: string,
+): Promise<Record<string, AcpSessionRegistryEntry>> {
+  try {
+    const parsed = JSON.parse(await readFile(registryPath, "utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return {};
+    return parsed as Record<string, AcpSessionRegistryEntry>;
+  } catch {
+    return {};
+  }
+}
+
+async function ensureAcpSessionRegistryEntry(
+  registryPath: string,
+  sessionFile: string,
+  cwd: string | null,
+  runtimeSessionId: string,
+): Promise<string> {
+  const registry = await readAcpSessionRegistry(registryPath);
+  for (const [key, entry] of Object.entries(registry)) {
+    if (entry?.sessionFile === sessionFile) return key;
+  }
+  const now = Date.now();
+  const next: Record<string, AcpSessionRegistryEntry> = {};
+  for (const [key, entry] of Object.entries(registry)) {
+    if (
+      typeof entry?.createdAt === "number" &&
+      now - entry.createdAt <= ACP_SESSION_REGISTRY_MAX_AGE_MS
+    ) {
+      next[key] = entry;
+    }
+  }
+  const key = randomUUID();
+  next[key] = {
+    runtimeSessionId,
+    sessionFile,
+    cwd: cwd ?? "",
+    createdAt: now,
+  };
+  await mkdir(path.dirname(registryPath), { recursive: true });
+  await writeFile(registryPath, `${JSON.stringify(next, null, "\t")}\n`, "utf8");
+  return key;
+}
+
+function attachStoreDir(bb: BbPluginApi): string {
+  const configured = process.env["BB_DATA_DIR"]?.trim();
+  const base =
+    configured !== undefined && configured.length > 0
+      ? configured
+      : path.join(homedir(), ".bb");
+  return path.join(base, "plugins", bb.pluginId, "bridge-data");
+}
+
+async function writePendingAttachRecord(
+  bb: BbPluginApi,
+  record: PendingAttachRecord,
+): Promise<string> {
+  const dir = attachStoreDir(bb);
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, "pending-attach.json");
+  await writeFile(file, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  return file;
+}
+
+async function latestSessionFileForCwd(
+  sessionsDir: string,
+  cwd: string,
+): Promise<string | undefined> {
+  const names = await readdir(sessionsDir).catch(() => [] as string[]);
+  let best: { file: string; mtimeMs: number } | undefined;
+  for (const name of names) {
+    if (!name.endsWith(".jsonl")) continue;
+    const file = path.join(sessionsDir, name);
+    const header = await readPrimeAgentSessionHeader(file).catch(
+      () => undefined,
+    );
+    if (header === undefined || header.cwd === null || header.cwd !== cwd) {
+      continue;
+    }
+    const info = await stat(file).catch(() => undefined);
+    if (info === undefined) continue;
+    if (best === undefined || info.mtimeMs > best.mtimeMs) {
+      best = { file, mtimeMs: info.mtimeMs };
+    }
+  }
+  return best?.file;
+}
+
+function resolveSpawnEnvironment(
+  mode: "fork" | "load",
+  sessionCwd: string | null,
+  option: string | undefined,
+  localHostId: string | undefined,
+): SpawnEnvironment {
+  if (option !== undefined && option !== "") {
+    const value = expandTilde(option);
+    if (value.includes("/")) {
+      return { type: "host", workspace: { type: "unmanaged", path: value } };
+    }
+    return { type: "reuse", environmentId: value };
+  }
+  // session/fork and session/load both pair the ACP session id with its
+  // workspace (sameCwd guard in prime-agent), so a spawned thread must run in
+  // the session workspace for the attach to be accepted.
+  if (sessionCwd !== null && sessionCwd !== "") {
+    return {
+      type: "host",
+      workspace: { type: "unmanaged", path: sessionCwd },
+      hostId: localHostId,
+    };
+  }
+  return { type: "project-default" };
+}
+
+function cliResult(
+  json: boolean,
+  exitCode: number,
+  stdout: string,
+  stderr: string,
+): PluginCliResult {
+  return json
+    ? {
+        exitCode,
+        stdout: JSON.stringify(
+          exitCode === 0
+            ? { ok: true, ...(stdout === "" ? {} : { result: JSON.parse(stdout) }) }
+            : { ok: false, error: stderr || stdout },
+          null,
+          2,
+        ),
+        stderr: "",
+      }
+    : { exitCode, stdout, stderr };
+}
+
+async function runPrimeAgentAttach(
+  bb: BbPluginApi,
+  ctx: { cwd?: string; projectId?: string; threadId?: string },
+  argv: string[],
+  json: boolean,
+): Promise<PluginCliResult> {
+  const mode = readPrimeAgentFlag(argv, "--mode") === "load" ? "load" : "fork";
+  const sessionSpec = readPrimeAgentFlag(argv, "--session");
+  const threadId = readPrimeAgentFlag(argv, "--thread") ?? null;
+  const title = readPrimeAgentFlag(argv, "--title");
+  const projectFlag = readPrimeAgentFlag(argv, "--project");
+  const environmentFlag = readPrimeAgentFlag(argv, "--environment");
+  const promptFlag = readPrimeAgentFlag(argv, "--prompt");
+  const promptFileFlag = readPrimeAgentFlag(argv, "--prompt-file");
+  const hostFlag = readPrimeAgentFlag(argv, "--host");
+
+  const agentDir = resolvePrimeAgentDir();
+  const sessionsDir = path.join(agentDir, "sessions");
+  let sessionFile: string | undefined;
+  try {
+    if (sessionSpec !== undefined && sessionSpec !== "") {
+      const candidate = expandTilde(sessionSpec);
+      if (existsSync(candidate)) {
+        sessionFile = candidate;
+      } else {
+        const registry = await readAcpSessionRegistry(
+          path.join(sessionsDir, ACP_SESSION_REGISTRY_FILENAME),
+        );
+        const entry = registry[candidate];
+        if (entry?.sessionFile !== undefined && entry.sessionFile !== null && existsSync(entry.sessionFile)) {
+          sessionFile = entry.sessionFile;
+        } else {
+          const byId = path.join(sessionsDir, `${candidate}.jsonl`);
+          if (existsSync(byId)) sessionFile = byId;
+        }
+      }
+    } else {
+      const cwd = ctx.cwd ?? process.env["BB_THREAD_CWD"];
+      if (cwd !== undefined && cwd !== "") {
+        sessionFile = await latestSessionFileForCwd(sessionsDir, cwd);
+      }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return cliResult(json, 1, "", `bb prime-agent attach: ${message}`);
+  }
+  if (sessionFile === undefined) {
+    return cliResult(
+      json,
+      1,
+      "",
+      "bb prime-agent attach: pass --session <session-file-or-id> (or run from the session workspace so the latest session there is used).",
+    );
+  }
+
+  let header: PrimeAgentSessionHeader;
+  try {
+    header = await readPrimeAgentSessionHeader(sessionFile);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return cliResult(json, 1, "", `bb prime-agent attach: ${message}`);
+  }
+
+  const registryPath = path.join(sessionsDir, ACP_SESSION_REGISTRY_FILENAME);
+  let acpSessionId: string;
+  try {
+    acpSessionId = await ensureAcpSessionRegistryEntry(
+      registryPath,
+      sessionFile,
+      header.cwd,
+      header.runtimeSessionId,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return cliResult(json, 1, "", `bb prime-agent attach: registry write failed: ${message}`);
+  }
+
+  const record: PendingAttachRecord = {
+    version: 1,
+    threadId,
+    acpSessionId,
+    sessionFile,
+    cwd: header.cwd,
+    mode,
+    createdAt: Date.now(),
+    ttlMs: threadId !== null ? PRIME_AGENT_ATTACH_KEYED_TTL_MS : PRIME_AGENT_ATTACH_UNKEYED_TTL_MS,
+  };
+  await writePendingAttachRecord(bb, record);
+
+  if (threadId !== null) {
+    const payload = {
+      ok: true,
+      threadId,
+      acpSessionId,
+      sessionFile,
+      mode,
+      hint:
+        mode === "load"
+          ? `Send a message to thread ${threadId}; the attach applies on its next turn and requires the thread to run in ${header.cwd ?? "the session workspace"}.`
+          : `Send a message to thread ${threadId}; the attach applies on its next turn as a branched copy of the session.`,
+    };
+    return cliResult(json, 0, JSON.stringify(payload), "");
+  }
+
+  const projectId = projectFlag ?? ctx.projectId;
+  if (projectId === undefined || projectId === "") {
+    return cliResult(
+      json,
+      1,
+      "",
+      "bb prime-agent attach: pass --project <id> (no project context available) — the record stays armed for 90s.",
+    );
+  }
+  const prompt =
+    promptFlag ??
+    (promptFileFlag !== undefined ? await readFile(expandTilde(promptFileFlag), "utf8") : PRIME_AGENT_ATTACH_IDLE_PROMPT);
+  let localHostId = hostFlag;
+  if (localHostId === undefined) {
+    const hosts = await bb.sdk.hosts.list().catch(() => []);
+    const connected = hosts.filter((host) => host.status === "connected");
+    if (connected.length === 1) localHostId = connected[0].id;
+  }
+  const environment = resolveSpawnEnvironment(mode, header.cwd, environmentFlag, localHostId);
+  try {
+    const spawnArgs = {
+      projectId,
+      providerId: "acp-prime-agent",
+      prompt,
+      environment,
+      ...(title !== undefined && title !== "" ? { title } : {}),
+    };
+    const spawned = await bb.sdk.threads.spawn(spawnArgs);
+    const newThreadId = typeof spawned?.id === "string" ? spawned.id : "";
+    const payload = {
+      ok: true,
+      threadId: newThreadId,
+      acpSessionId,
+      sessionFile,
+      cwd: header.cwd,
+      mode,
+    };
+    return cliResult(
+      json,
+      0,
+      JSON.stringify(payload),
+      "",
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return cliResult(json, 1, "", `bb prime-agent attach: spawn failed: ${message}`);
   }
 }
 
@@ -182,6 +567,14 @@ export default async function plugin(bb: BbPluginApi) {
           errorMessage: z.string().optional(),
         }),
       },
+      // PRIME-25: replayed user prompts from an attached session render as
+      // extension items (the bridge owns the "history" kind).
+      history: {
+        item: z.object({
+          role: z.enum(["user", "assistant", "system"]),
+          text: z.string(),
+        }),
+      },
     },
     experimental_bridgeOptions: {
       // Resolve the dialect by id (also matched by launcher basename as a
@@ -242,10 +635,20 @@ export default async function plugin(bb: BbPluginApi) {
         summary: "Inspect and clean up Prime Agent background services",
         usage: "bb prime-agent doctor [--fix] [--json]",
       },
+      {
+        name: "attach",
+        summary: "Attach an existing prime-agent session to a bb thread",
+        usage:
+          "bb prime-agent attach [--session <file-or-id>] [--thread <thread-id>] [--mode fork|load] [--title <t>] [--prompt <text>] [--prompt-file <path>] [--project <id>] [--environment <id-or-path>] [--json]",
+      },
     ],
-    async run(argv) {
+    async run(argv, ctx) {
       const json = argv.includes("--json");
       const cmd = argv[0];
+
+      if (cmd === "attach") {
+        return await runPrimeAgentAttach(bb, ctx, argv.slice(1), json);
+      }
 
       if (cmd === "install") {
         if (!argv.includes("--yes")) {
