@@ -1,11 +1,37 @@
 #!/usr/bin/env node
 import { spawn, spawnSync, execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
 const INSTALL_URL = "https://app.primeintellect.ai/prime-agent/install.sh";
+
+// PRIME-27/.env: load API keys from the prime-agent project .env.local into the
+// child environment. bb GUI processes have no shell rc, so keys like
+// OLLAMA_API_KEY / LLAMA_CLOUD_API_KEY would otherwise be invisible to
+// prime-agent extensions (e.g. pi-web-search). File values WIN over inherited
+// env so .env.local edits are always picked up; missing file is not an error.
+function loadProjectEnvLocal() {
+  const envPath = path.join(homedir(), "Development", "prime-agent", ".env.local");
+  let raw;
+  try {
+    raw = readFileSync(envPath, "utf8");
+  } catch {
+    return;
+  }
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    let v = trimmed.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if (k) process.env[k] = v;
+  }
+}
+loadProjectEnvLocal();
 
 function findPrimeAgentBinary() {
   const home = homedir();
