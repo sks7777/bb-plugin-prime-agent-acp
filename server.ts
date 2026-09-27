@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { chmodSync, copyFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -177,30 +177,44 @@ async function ensureAcpSessionRegistryEntry(
   cwd: string | null,
   runtimeSessionId: string,
 ): Promise<string> {
-  const registry = await readAcpSessionRegistry(registryPath);
-  for (const [key, entry] of Object.entries(registry)) {
-    if (entry?.sessionFile === sessionFile) return key;
-  }
+  await mkdir(path.dirname(registryPath), { recursive: true });
   const now = Date.now();
-  const next: Record<string, AcpSessionRegistryEntry> = {};
-  for (const [key, entry] of Object.entries(registry)) {
-    if (
-      typeof entry?.createdAt === "number" &&
-      now - entry.createdAt <= ACP_SESSION_REGISTRY_MAX_AGE_MS
-    ) {
-      next[key] = entry;
+  const key = randomUUID();
+  // Re-read immediately before writing so entries registered by a concurrent
+  // prime-agent process survive, and publish via temp+rename so a concurrent
+  // reader never observes a truncated registry (review fix: read-modify-write
+  // clobbered concurrent writers and could hand out truncated JSON).
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const fresh = await readAcpSessionRegistry(registryPath);
+    for (const [existingKey, entry] of Object.entries(fresh)) {
+      if (entry?.sessionFile === sessionFile) return existingKey;
+    }
+    const next: Record<string, AcpSessionRegistryEntry> = {};
+    for (const [entryKey, entry] of Object.entries(fresh)) {
+      if (
+        typeof entry?.createdAt === "number" &&
+        now - entry.createdAt <= ACP_SESSION_REGISTRY_MAX_AGE_MS
+      ) {
+        next[entryKey] = entry;
+      }
+    }
+    next[key] = {
+      runtimeSessionId,
+      sessionFile,
+      cwd: cwd ?? "",
+      createdAt: now,
+    };
+    const tempPath = `${registryPath}.tmp-${process.pid}-${attempt}`;
+    try {
+      await writeFile(tempPath, `${JSON.stringify(next, null, "\t")}\n`, "utf8");
+      await rename(tempPath, registryPath);
+      return key;
+    } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => undefined);
+      if (attempt === 2) throw error;
     }
   }
-  const key = randomUUID();
-  next[key] = {
-    runtimeSessionId,
-    sessionFile,
-    cwd: cwd ?? "",
-    createdAt: now,
-  };
-  await mkdir(path.dirname(registryPath), { recursive: true });
-  await writeFile(registryPath, `${JSON.stringify(next, null, "\t")}\n`, "utf8");
-  return key;
+  throw new Error("could not write the ACP session registry");
 }
 
 function attachStoreDir(bb: BbPluginApi): string {
@@ -302,6 +316,15 @@ async function runPrimeAgentAttach(
 ): Promise<PluginCliResult> {
   const mode = readPrimeAgentFlag(argv, "--mode") === "load" ? "load" : "fork";
   const sessionSpec = readPrimeAgentFlag(argv, "--session");
+  const requestedThreadId = readPrimeAgentFlag(argv, "--thread");
+  if (mode === "load" && requestedThreadId === undefined) {
+    return cliResult(
+      json,
+      1,
+      "",
+      "bb prime-agent attach: --mode load requires --thread <thread-id> (the thread must exist so bb can run its hosted-session claim checks).",
+    );
+  }
   const threadId = readPrimeAgentFlag(argv, "--thread") ?? null;
   const title = readPrimeAgentFlag(argv, "--title");
   const projectFlag = readPrimeAgentFlag(argv, "--project");
@@ -384,16 +407,37 @@ async function runPrimeAgentAttach(
   await writePendingAttachRecord(bb, record);
 
   if (threadId !== null) {
+    let promptSent = false;
+    let promptError: string | undefined;
+    const prompt = promptFlag ?? (promptFileFlag !== undefined ? await readFile(expandTilde(promptFileFlag), "utf8") : undefined);
+    if (prompt !== undefined && prompt !== "") {
+      // Send the prompt so the attach applies on the turn it arms (review
+      // fix: --prompt with --thread was silently dropped).
+      try {
+        await bb.sdk.threads.send({
+          threadId,
+          input: [{ type: "text", text: prompt, mentions: [] }],
+          mode: "auto",
+        });
+        promptSent = true;
+      } catch (error) {
+        promptError = error instanceof Error ? error.message : String(error);
+      }
+    }
     const payload = {
       ok: true,
       threadId,
       acpSessionId,
       sessionFile,
       mode,
+      ...(promptSent ? { promptSent: true } : {}),
+      ...(promptError !== undefined ? { promptError } : {}),
       hint:
-        mode === "load"
-          ? `Send a message to thread ${threadId}; the attach applies on its next turn and requires the thread to run in ${header.cwd ?? "the session workspace"}.`
-          : `Send a message to thread ${threadId}; the attach applies on its next turn as a branched copy of the session.`,
+        promptSent === true
+          ? `Prompt sent; the attach applies on this turn${mode === "load" ? " and requires the thread to run in " + (header.cwd ?? "the session workspace") : " as a branched copy of the session"}.`
+          : mode === "load"
+            ? `Send a message to thread ${threadId}; the attach applies on its next turn and requires the thread to run in ${header.cwd ?? "the session workspace"}.`
+            : `Send a message to thread ${threadId}; the attach applies on its next turn as a branched copy of the session.`,
     };
     return cliResult(json, 0, JSON.stringify(payload), "");
   }

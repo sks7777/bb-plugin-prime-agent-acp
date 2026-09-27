@@ -305,71 +305,115 @@ var PRIME_AGENT_ATTACH_UNKEYED_TTL_MS = 90 * 1000;
 var PRIME_AGENT_REPLAY_MAX_DELTAS = 400;
 var PRIME_AGENT_REPLAY_MAX_TOTAL_CHARS = 400 * 1024;
 var PRIME_AGENT_REPLAY_MAX_TEXT_CHARS = 8000;
+var PRIME_AGENT_REPLAY_MAX_FILE_BYTES = 16 * 1024 * 1024;
+var PRIME_AGENT_REPLAY_MAX_CHAIN_ENTRIES = 20000;
 
-function primeAgentAttachStoreDir() {
+function primeAgentPendingAttachPaths() {
+  const paths = [];
   if (primeAgentBridgeDataDir !== void 0 && primeAgentBridgeDataDir !== "") {
-    return primeAgentBridgeDataDir;
+    paths.push(path2.join(primeAgentBridgeDataDir, "pending-attach.json"));
   }
-  return path2.join(os.homedir(), ".bb", "plugins", "prime-agent-acp", "bridge-data");
+  // Fallback to the canonical bridge-data location so a dataDir mismatch
+  // between the CLI writer and this worker can never strand a record.
+  paths.push(path2.join(os.homedir(), ".bb", "plugins", "prime-agent-acp", "bridge-data", "pending-attach.json"));
+  return [...new Set(paths)];
 }
 
-function primeAgentPendingAttachPath() {
-  return path2.join(primeAgentAttachStoreDir(), "pending-attach.json");
-}
-
-async function primeAgentConsumePendingAttach() {
-  try {
-    await fs.rm(primeAgentPendingAttachPath(), { force: true });
-  } catch {
-  }
-}
-
+// Atomic consume: exactly one caller wins the rename; the loser sees no file
+// and falls through to the normal path (review fix: read-then-delete raced).
+// Read-only peek used for eligibility checks; the atomic claim below is the
+// single consume arbiter. Eligibility here avoids stealing a keyed record
+// with a rename that a non-matching request cannot undo.
 async function primeAgentReadPendingAttach() {
-  try {
-    const parsed = JSON.parse(await fs.readFile(primeAgentPendingAttachPath(), "utf8"));
-    if (!primeAgentIsRecord(parsed) || parsed.version !== PRIME_AGENT_ATTACH_RECORD_VERSION) {
+  for (const pendingPath of primeAgentPendingAttachPaths()) {
+    try {
+      const parsed = JSON.parse(await fs.readFile(pendingPath, "utf8"));
+      if (!primeAgentIsRecord(parsed) || parsed.version !== PRIME_AGENT_ATTACH_RECORD_VERSION) {
+        return void 0;
+      }
+      return parsed;
+    } catch (error) {
+      if (error !== void 0 && typeof error === "object" && error.code === "ENOENT") {
+        continue;
+      }
       return void 0;
     }
-    return parsed;
-  } catch {
-    return void 0;
   }
+  return void 0;
+}
+
+// Atomic consume: exactly one caller wins the rename; a caller that only
+// peeked but did not claim falls through to the normal path (review fix:
+// read-then-delete raced). The claimed copy is validated again so a record
+// replaced between peek and claim cannot hijack the request.
+async function primeAgentClaimPendingAttach() {
+  for (const pendingPath of primeAgentPendingAttachPaths()) {
+    const claimedPath = `${pendingPath}.claimed-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+    try {
+      await fs.rename(pendingPath, claimedPath);
+    } catch {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(await fs.readFile(claimedPath, "utf8"));
+      if (!primeAgentIsRecord(parsed) || parsed.version !== PRIME_AGENT_ATTACH_RECORD_VERSION) {
+        await primeAgentDropClaimedAttach(claimedPath);
+        return void 0;
+      }
+      return { record: parsed, claimedPath };
+    } catch {
+      await primeAgentDropClaimedAttach(claimedPath);
+      return void 0;
+    }
+  }
+  return void 0;
+}
+
+async function primeAgentDropClaimedAttach(claimedPath) {
+  try {
+    await fs.rm(claimedPath, { force: true });
+  } catch {
+  }
+}
+
+function primeAgentAttachEligible(record, args) {
+  if (record === void 0) return false;
+  if (typeof record.acpSessionId !== "string" || record.acpSessionId === "") return false;
+  if (record.mode !== "fork" && record.mode !== "load") return false;
+  const unkeyed = record.threadId === void 0 || record.threadId === null;
+  // Load binds the thread to the exact session id; without a target thread bb
+  // cannot run its hosted-session claim checks, so load requires a keyed
+  // record (the bb daemon rejects a provider thread another thread hosts).
+  if (record.mode === "load" && unkeyed) return false;
+  if (!unkeyed && record.threadId !== args.threadId) return false;
+  if (typeof record.createdAt !== "number") return false;
+  const ttl = unkeyed ? PRIME_AGENT_ATTACH_UNKEYED_TTL_MS : typeof record.ttlMs === "number" ? record.ttlMs : PRIME_AGENT_ATTACH_DEFAULT_TTL_MS;
+  if (Date.now() - record.createdAt > ttl) return false;
+  const recordCwd = typeof record.cwd === "string" && record.cwd !== "" ? record.cwd : void 0;
+  // session/fork and session/load enforce the session workspace on the agent
+  // side, so an unkeyed record (any thread/start may claim it) must not fire
+  // outside the recorded workspace either.
+  if (unkeyed && recordCwd !== void 0 && recordCwd !== args.cwd) return false;
+  if (record.mode === "load" && recordCwd !== void 0 && recordCwd !== args.cwd) return false;
+  if (unkeyed && args.method !== "thread/start") return false;
+  return true;
 }
 
 async function primeAgentResolveAttachRequest(args) {
   if (args.method === "thread/fork") {
     return void 0;
   }
-  const record = await primeAgentReadPendingAttach();
-  if (record === void 0) {
+  const peeked = await primeAgentReadPendingAttach();
+  if (!primeAgentAttachEligible(peeked, args)) {
     return void 0;
   }
-  if (typeof record.acpSessionId !== "string" || record.acpSessionId === "") {
+  const claim = await primeAgentClaimPendingAttach();
+  if (claim === void 0 || !primeAgentAttachEligible(claim.record, args)) {
+    if (claim !== void 0) await primeAgentDropClaimedAttach(claim.claimedPath);
     return void 0;
   }
-  const unkeyed = record.threadId === void 0 || record.threadId === null;
-  if (!unkeyed && record.threadId !== args.threadId) {
-    return void 0;
-  }
-  if (typeof record.createdAt !== "number") {
-    return void 0;
-  }
-  const ttl = unkeyed ? PRIME_AGENT_ATTACH_UNKEYED_TTL_MS : typeof record.ttlMs === "number" ? record.ttlMs : PRIME_AGENT_ATTACH_DEFAULT_TTL_MS;
-  if (Date.now() - record.createdAt > ttl) {
-    await primeAgentConsumePendingAttach();
-    return void 0;
-  }
-  const recordCwd = typeof record.cwd === "string" && record.cwd !== "" ? record.cwd : void 0;
-  if (record.mode === "load" && recordCwd !== void 0 && recordCwd !== args.cwd) {
-    // session/load rejects a registered session whose cwd differs from the
-    // request cwd; leave the record for a thread that runs in the session
-    // workspace instead of degrading silently.
-    return void 0;
-  }
-  if (unkeyed && args.method !== "thread/start") {
-    return void 0;
-  }
-  await primeAgentConsumePendingAttach();
+  const record = claim.record;
+  await primeAgentDropClaimedAttach(claim.claimedPath);
   if (record.mode === "fork") {
     return {
       kind: "fork",
@@ -398,25 +442,49 @@ function primeAgentReplayClip(text, maxChars) {
 }
 
 async function primeAgentReadSessionChain(sessionFile) {
-  const raw = await fs.readFile(sessionFile, "utf8");
+  // Stream instead of readFile+split: session jsonl can reach tens of MB and
+  // this runs on the shared plugin-host worker event loop (review fix).
+  const info = await fs.stat(sessionFile).catch(() => void 0);
+  if (info === void 0 || !info.isFile()) {
+    return [];
+  }
+  if (info.size > PRIME_AGENT_REPLAY_MAX_FILE_BYTES) {
+    throw new Error(`session file too large for history replay: ${info.size} bytes`);
+  }
+  const nodeFs = await import("node:fs");
+  const nodeReadline = await import("node:readline");
+  const stream = nodeFs.createReadStream(sessionFile, { encoding: "utf8" });
+  const lines = nodeReadline.createInterface({ input: stream, crlfDelay: Infinity });
+  // Retain full entries only for message records the replay renders; other
+  // entries contribute just their id/parentId chain links.
   const byId = new Map();
   const order = [];
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed === "") {
-      continue;
+  try {
+    for await (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed === "") {
+        continue;
+      }
+      let entry;
+      try {
+        entry = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!primeAgentIsRecord(entry) || typeof entry.id !== "string" || entry.id === "") {
+        continue;
+      }
+      const keep = entry.type === "message" && primeAgentIsRecord(entry.message)
+        ? entry
+        : { id: entry.id, parentId: entry.parentId, type: entry.type };
+      if (!byId.has(entry.id)) {
+        order.push(keep);
+      }
+      byId.set(entry.id, keep);
     }
-    let entry;
-    try {
-      entry = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-    if (!primeAgentIsRecord(entry) || typeof entry.id !== "string") {
-      continue;
-    }
-    byId.set(entry.id, entry);
-    order.push(entry);
+  } finally {
+    lines.close();
+    stream.destroy();
   }
   const referenced = new Set();
   for (const entry of byId.values()) {
@@ -437,8 +505,10 @@ async function primeAgentReadSessionChain(sessionFile) {
     return [];
   }
   const chain = [];
+  const visited = new Set();
   let cursor = leaf;
-  while (cursor !== void 0) {
+  while (cursor !== void 0 && !visited.has(cursor.id) && chain.length <= PRIME_AGENT_REPLAY_MAX_CHAIN_ENTRIES) {
+    visited.add(cursor.id);
     chain.push(cursor);
     const parentId = typeof cursor.parentId === "string" ? cursor.parentId : void 0;
     cursor = parentId !== void 0 ? byId.get(parentId) : void 0;
@@ -533,10 +603,23 @@ async function primeAgentEmitHistoryReplay(session, record) {
         const resultMessage = toolResultsById.get(part.id);
         const resultText = resultMessage && Array.isArray(resultMessage.content) ? resultMessage.content.filter((candidate) => primeAgentIsRecord(candidate) && candidate.type === "text").map((candidate) => typeof candidate.text === "string" ? candidate.text : "").join("\n").trim() : "";
         index += 1;
+        // Tool args can carry full payloads (file contents); serialize, clip
+        // and count them against the replay budget like every other text
+        // (review fix: args bypassed the budget entirely).
+        let argsPayload;
+        if (primeAgentIsRecord(part.arguments)) {
+          const serialized = JSON.stringify(part.arguments);
+          if (serialized.length <= PRIME_AGENT_REPLAY_MAX_TEXT_CHARS) {
+            argsPayload = part.arguments;
+          } else {
+            argsPayload = { truncated: true, preview: primeAgentReplayClip(serialized, PRIME_AGENT_REPLAY_MAX_TEXT_CHARS) };
+            totalChars += argsPayload.preview.length;
+          }
+        }
         const item = {
           type: "tool",
           tool: typeof part.name === "string" && part.name !== "" ? part.name : "tool",
-          ...(primeAgentIsRecord(part.arguments) ? { args: part.arguments } : {}),
+          ...(argsPayload !== void 0 ? { args: argsPayload } : {}),
           ...(resultText !== "" ? { result: primeAgentReplayClip(resultText, PRIME_AGENT_REPLAY_MAX_TEXT_CHARS) } : {})
         };
         deltas.push({ kind: "item.open", key: { providerItemId: `prime-hist-${index}-tool` }, item });
@@ -637,7 +720,7 @@ SPIKE_PRETURN_TAIL_ANCHOR = """    deferredEmits.length = 0;
     return session;"""
 
 ATTACH_TAIL_REPLACED = """    deferredEmits.length = 0;
-    if (request.primeAgentAttach !== void 0) {
+    if (request.primeAgentAttach !== void 0 && (request.primeAgentAttach.mode !== "load" || session.providerThreadId === request.primeAgentAttach.acpSessionId)) {
       try {
         await primeAgentEmitHistoryReplay(session, request.primeAgentAttach);
       } catch (error) {
@@ -698,6 +781,30 @@ ATTACH_FORK_PARAMS_ANCHOR = """      const forkedSession = await connection.requ
         },
         resultSchema: acpSessionForkResultSchema
       });"""
+
+LOAD_FAILURE_CATCH_ANCHOR = """      } catch {
+        sessionId = void 0;
+        session.loading = false;
+        session.loadingSessionId = void 0;
+        session.pendingLoadUsageUpdate = void 0;
+      }"""
+
+LOAD_FAILURE_CATCH_REPLACED = """      } catch (primeAgentLoadError) {
+        if (request.primeAgentAttach !== void 0 && request.primeAgentAttach.mode === "load") {
+          // Load-mode attach must not degrade silently: the record is already
+          // consumed and the thread must not continue as an empty session
+          // while the timeline shows the source history (review fix).
+          sendNotification(BRIDGE_NOTIFICATION_METHODS.error, {
+            threadId: bbThreadId,
+            message: `prime-agent attach (load) failed: ${primeAgentDescribeAttachError(primeAgentLoadError)}; the pending record was consumed - re-run bb prime-agent attach.`
+          });
+          throw primeAgentLoadError;
+        }
+        sessionId = void 0;
+        session.loading = false;
+        session.loadingSessionId = void 0;
+        session.pendingLoadUsageUpdate = void 0;
+      }"""
 
 ATTACH_FORK_PARAMS_REPLACED = """      const forkedSession = await connection.request({
         method: "session/fork",
@@ -788,6 +895,11 @@ def build_patched_source(dialect_source: str, sdk_source: str) -> str:
             "attach fork params",
             ATTACH_FORK_PARAMS_ANCHOR,
             ATTACH_FORK_PARAMS_REPLACED,
+        ),
+        (
+            "load failure catch",
+            LOAD_FAILURE_CATCH_ANCHOR,
+            LOAD_FAILURE_CATCH_REPLACED,
         ),
     ):
         if patched.count(anchor) != 1:
