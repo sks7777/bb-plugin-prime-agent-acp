@@ -2,7 +2,7 @@
 // VENDORED FILE -- DO NOT EDIT BY HAND.
 // Source: @get-bb/plugin-sdk@0.4.84 dist/provider-bridge-acp.js
 //         + prime-agent ACP dialect injected by scripts/apply-dialect.py
-// Generated: 2026-09-27
+// Generated: 2026-09-30
 // Re-generate after an SDK bump: see the header in scripts/apply-dialect.py
 // ============================================================================
 
@@ -6131,6 +6131,72 @@ function createAcpDeltaTranslator(options = {}) {
   let injectedToolsByName = /* @__PURE__ */ new Map();
   const injectedToolBindings = /* @__PURE__ */ new Map();
   const pendingInjectedCalls = /* @__PURE__ */ new Map();
+
+  // PRIME_AGENT_MESSAGE_STREAMS: the one currently open keyed assistant stream
+  // per thread ({ key, messageId }), plus a monotonically increasing counter so
+  // a stream reopened after a close (tool call, turn end, messageId boundary)
+  // never reuses an already-settled providerItemId.
+  const primeAssistantStreamsByThread = /* @__PURE__ */ new Map();
+  const primeAssistantStreamCounterByThread = /* @__PURE__ */ new Map();
+  function primeAgentAssistantMessageId(update) {
+    const value = update?.messageId;
+    return typeof value === "string" && value.length > 0 ? value : void 0;
+  }
+  function primeAgentAssistantKeyPart(value) {
+    return value.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+  }
+  function primeAgentAssistantStreamKey(threadId, messageId) {
+    const n = (primeAssistantStreamCounterByThread.get(threadId) ?? 0) + 1;
+    primeAssistantStreamCounterByThread.set(threadId, n);
+    return {
+      providerItemId: `prime-agent-msg-${primeAgentAssistantKeyPart(messageId)}-${n}`
+    };
+  }
+  function closeAssistantMessageStreams(context) {
+    const threadId = context?.threadId ?? "";
+    const open = primeAssistantStreamsByThread.get(threadId);
+    if (open === void 0) {
+      return [];
+    }
+    primeAssistantStreamsByThread.delete(threadId);
+    return [{ kind: "item.textClose", key: open.key, channel: "agentMessage" }];
+  }
+  function primeAgentAssistantTextDeltas(update, text, context, rawEvent) {
+    const messageId = primeAgentAssistantMessageId(update);
+    const fallback = noTurnFallbackFor(rawEvent);
+    const deltas = [closeThoughtStream()];
+    const threadId = context?.threadId ?? "";
+    if (messageId === void 0) {
+      deltas.push({
+        kind: "item.textDelta",
+        key: { channel: ASSISTANT_STREAM_KEY },
+        channel: "agentMessage",
+        text,
+        noTurnFallback: fallback
+      });
+      return deltas;
+    }
+    let open = primeAssistantStreamsByThread.get(threadId);
+    if (open !== void 0 && open.messageId !== messageId) {
+      primeAssistantStreamsByThread.delete(threadId);
+      deltas.push({ kind: "item.textClose", key: open.key, channel: "agentMessage" });
+      open = void 0;
+    }
+    let key = open?.key;
+    if (key === void 0) {
+      key = primeAgentAssistantStreamKey(threadId, messageId);
+      primeAssistantStreamsByThread.set(threadId, { key, messageId });
+    }
+    deltas.push({
+      kind: "item.textDelta",
+      key,
+      channel: "agentMessage",
+      text,
+      noTurnFallback: fallback
+    });
+    return deltas;
+  }
+
   function callKey(context, toolCallId) {
     return `${context?.threadId ?? ""} ${toolCallId}`;
   }
@@ -6160,6 +6226,11 @@ function createAcpDeltaTranslator(options = {}) {
       injectedToolBindings.delete(key);
     }
     pendingInjectedCalls.delete(context?.threadId ?? "");
+    // PRIME_AGENT_MESSAGE_STREAMS: drop any stale keyed assistant stream so a
+    // new turn never appends into a previous turn's stream. Normal turn ends
+    // already closed it (flushOpenTurnWork); this only matters after an
+    // abnormal stop where no close was emitted.
+    primeAssistantStreamsByThread.delete(context?.threadId ?? "");
   }
   function configureInjectedTools(tools) {
     injectedToolsByName = new Map(tools.map((tool) => [tool.name, tool]));
@@ -6426,6 +6497,7 @@ function createAcpDeltaTranslator(options = {}) {
   function flushOpenTurnWork(context, status) {
     return [
       closeThoughtStream(),
+      ...closeAssistantMessageStreams(context),
       closeAssistantStream(),
       ...drainOpenToolCalls(context, status)
     ];
@@ -6439,16 +6511,9 @@ function createAcpDeltaTranslator(options = {}) {
         if (text === void 0) {
           return suppressedUnhandled(rawEvent);
         }
-        return [
-          closeThoughtStream(),
-          {
-            kind: "item.textDelta",
-            key: { channel: ASSISTANT_STREAM_KEY },
-            channel: "agentMessage",
-            text,
-            noTurnFallback: noTurnFallbackFor(rawEvent)
-          }
-        ];
+        // PRIME_AGENT_MESSAGE_STREAMS: keyed per messageId; see
+        // primeAgentAssistantTextDeltas for the split/concatenation rationale.
+        return primeAgentAssistantTextDeltas(parsed.data, text, context, rawEvent);
       }
       case "agent_thought_chunk": {
         const parsed = acpAgentThoughtChunkUpdateSchema.safeParse(update);
@@ -6472,7 +6537,7 @@ function createAcpDeltaTranslator(options = {}) {
           return suppressedUnhandled(rawEvent);
         }
         const event = withDialectIdentity(parsed.data);
-        const flush = [closeThoughtStream(), closeAssistantStream()];
+        const flush = [closeThoughtStream(), ...closeAssistantMessageStreams(context), closeAssistantStream()];
         const announcedKey = callKey(context, event.toolCallId);
         const bound = bindAnnouncedCall(context, event);
         if (bound !== void 0) {
@@ -6620,7 +6685,12 @@ function createAcpDeltaTranslator(options = {}) {
         if (sessionInfoActions.length === 0) {
           return [];
         }
-        const sessionInfoDeltas = [closeThoughtStream(), closeAssistantStream()];
+        // PRIME_AGENT_MESSAGE_STREAMS: assistant text streams are keyed by
+        // providerItemId, so a delegation item.open can no longer detach them
+        // (bb only detaches providerItemId-less agentMessage streams). Emitting
+        // closeAssistantStream() here used to split the in-flight message into
+        // a completed bubble + a fresh one, mid-word.
+        const sessionInfoDeltas = [];
         for (const sessionInfoAction of sessionInfoActions) {
           if (sessionInfoAction.op === "delegate") {
             const sessionInfoItemKey = `${PRIME_AGENT_SUBAGENT_ITEM_KEY_PREFIX}${sessionInfoAction.id}`;
@@ -6718,8 +6788,12 @@ function createAcpDeltaTranslator(options = {}) {
   function translateAcpEvent(event, context) {
     const errorEnvelope = errorEnvelopeSchema.safeParse(event);
     if (errorEnvelope.success) {
+      // PRIME_AGENT_MESSAGE_STREAMS: finalize the open keyed stream under the
+      // dying turn before the error settles it.
+      const primeAgentStreamCloses = closeAssistantMessageStreams(context);
       clearThreadCalls(context);
       return [
+        ...primeAgentStreamCloses,
         {
           kind: "provider.error",
           message: "Provider error",

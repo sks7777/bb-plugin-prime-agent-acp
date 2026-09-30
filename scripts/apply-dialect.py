@@ -13,6 +13,12 @@ The script also applies lifecycle patches to the vendored bridge
 matching resume reuses it, and initialize agentInfo.version is checked against
 PRIME_AGENT_MIN_SUPPORTED_VERSION. See the KEEP_ALIVE_HELPERS block below.
 
+It also patches assistant text streaming (PRIME_AGENT_MESSAGE_STREAMS): each
+assistant message streams under its own providerItemId-keyed stream so bb's
+ingest cannot detach it mid-word when a delegation tick opens an item during
+the stream, and a changed messageId starts a new bubble instead of
+concatenating onto the previous text without a separator.
+
 Usage:
     python3 scripts/apply-dialect.py          # apply to vendor/provider-bridge-acp.js
     python3 scripts/apply-dialect.py --check  # verify vendor/ matches a fresh apply
@@ -88,7 +94,12 @@ SESSION_INFO_CASE = """      case "session_info_update": {
         if (sessionInfoActions.length === 0) {
           return [];
         }
-        const sessionInfoDeltas = [closeThoughtStream(), closeAssistantStream()];
+        // PRIME_AGENT_MESSAGE_STREAMS: assistant text streams are keyed by
+        // providerItemId, so a delegation item.open can no longer detach them
+        // (bb only detaches providerItemId-less agentMessage streams). Emitting
+        // closeAssistantStream() here used to split the in-flight message into
+        // a completed bubble + a fresh one, mid-word.
+        const sessionInfoDeltas = [];
         for (const sessionInfoAction of sessionInfoActions) {
           if (sessionInfoAction.op === "delegate") {
             const sessionInfoItemKey = `${PRIME_AGENT_SUBAGENT_ITEM_KEY_PREFIX}${sessionInfoAction.id}`;
@@ -822,8 +833,196 @@ ATTACH_FORK_PARAMS_REPLACED = """      const forkedSession = await connection.re
       });"""
 
 
-HEADER_RULE = "=" * 76
 
+# ---------------------------------------------------------------------------
+# PRIME_AGENT_MESSAGE_STREAMS: per-messageId assistant text streams.
+#
+# bb's ingest detaches the open assistant text stream whenever ANY other item
+# opens (detachAssistantStreams only spares streams whose delta key carries a
+# providerItemId). The stock bridge streams every assistant chunk through one
+# shared channel key ("assistant"), so a mid-stream item.open -- e.g. a
+# delegation tick for an rlm child arriving while the model is still streaming
+# -- cut the bubble mid-word and started a fresh bubble for the rest of the
+# message. prime-agent also publishes ui.notify banners as agent_message_chunk
+# with a unique messageId; the shared channel key concatenated them onto the
+# model text with no separator ("...edit is disabled.I'll start...").
+#
+# The patch keys each assistant stream with a fresh providerItemId derived from
+# the chunk's ACP messageId: a keyed stream survives item.open, so delegation
+# chips interleave with streaming text without splitting it, and a changed
+# messageId closes the previous stream so banners and consecutive assistant
+# messages become their own bubbles. Chunks without a messageId (any other ACP
+# agent behind this bridge) keep the stock channel-key behavior.
+# ---------------------------------------------------------------------------
+
+MESSAGE_STREAMS_STATE_ANCHOR = "  const pendingInjectedCalls = /* @__PURE__ */ new Map();"
+
+MESSAGE_STREAMS_STATE_REPLACED = MESSAGE_STREAMS_STATE_ANCHOR + """
+
+  // PRIME_AGENT_MESSAGE_STREAMS: the one currently open keyed assistant stream
+  // per thread ({ key, messageId }), plus a monotonically increasing counter so
+  // a stream reopened after a close (tool call, turn end, messageId boundary)
+  // never reuses an already-settled providerItemId.
+  const primeAssistantStreamsByThread = /* @__PURE__ */ new Map();
+  const primeAssistantStreamCounterByThread = /* @__PURE__ */ new Map();
+  function primeAgentAssistantMessageId(update) {
+    const value = update?.messageId;
+    return typeof value === "string" && value.length > 0 ? value : void 0;
+  }
+  function primeAgentAssistantKeyPart(value) {
+    return value.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+  }
+  function primeAgentAssistantStreamKey(threadId, messageId) {
+    const n = (primeAssistantStreamCounterByThread.get(threadId) ?? 0) + 1;
+    primeAssistantStreamCounterByThread.set(threadId, n);
+    return {
+      providerItemId: `prime-agent-msg-${primeAgentAssistantKeyPart(messageId)}-${n}`
+    };
+  }
+  function closeAssistantMessageStreams(context) {
+    const threadId = context?.threadId ?? "";
+    const open = primeAssistantStreamsByThread.get(threadId);
+    if (open === void 0) {
+      return [];
+    }
+    primeAssistantStreamsByThread.delete(threadId);
+    return [{ kind: "item.textClose", key: open.key, channel: "agentMessage" }];
+  }
+  function primeAgentAssistantTextDeltas(update, text, context, rawEvent) {
+    const messageId = primeAgentAssistantMessageId(update);
+    const fallback = noTurnFallbackFor(rawEvent);
+    const deltas = [closeThoughtStream()];
+    const threadId = context?.threadId ?? "";
+    if (messageId === void 0) {
+      deltas.push({
+        kind: "item.textDelta",
+        key: { channel: ASSISTANT_STREAM_KEY },
+        channel: "agentMessage",
+        text,
+        noTurnFallback: fallback
+      });
+      return deltas;
+    }
+    let open = primeAssistantStreamsByThread.get(threadId);
+    if (open !== void 0 && open.messageId !== messageId) {
+      primeAssistantStreamsByThread.delete(threadId);
+      deltas.push({ kind: "item.textClose", key: open.key, channel: "agentMessage" });
+      open = void 0;
+    }
+    let key = open?.key;
+    if (key === void 0) {
+      key = primeAgentAssistantStreamKey(threadId, messageId);
+      primeAssistantStreamsByThread.set(threadId, { key, messageId });
+    }
+    deltas.push({
+      kind: "item.textDelta",
+      key,
+      channel: "agentMessage",
+      text,
+      noTurnFallback: fallback
+    });
+    return deltas;
+  }
+"""
+
+MESSAGE_STREAMS_CHUNK_ANCHOR = """      case "agent_message_chunk": {
+        const parsed = acpAgentMessageChunkUpdateSchema.safeParse(update);
+        const text = parsed.success ? extractAcpContentText(parsed.data.content) : void 0;
+        if (text === void 0) {
+          return suppressedUnhandled(rawEvent);
+        }
+        return [
+          closeThoughtStream(),
+          {
+            kind: "item.textDelta",
+            key: { channel: ASSISTANT_STREAM_KEY },
+            channel: "agentMessage",
+            text,
+            noTurnFallback: noTurnFallbackFor(rawEvent)
+          }
+        ];
+      }"""
+
+MESSAGE_STREAMS_CHUNK_REPLACED = """      case "agent_message_chunk": {
+        const parsed = acpAgentMessageChunkUpdateSchema.safeParse(update);
+        const text = parsed.success ? extractAcpContentText(parsed.data.content) : void 0;
+        if (text === void 0) {
+          return suppressedUnhandled(rawEvent);
+        }
+        // PRIME_AGENT_MESSAGE_STREAMS: keyed per messageId; see
+        // primeAgentAssistantTextDeltas for the split/concatenation rationale.
+        return primeAgentAssistantTextDeltas(parsed.data, text, context, rawEvent);
+      }"""
+
+MESSAGE_STREAMS_CLEAR_ANCHOR = """
+  function clearThreadCalls(context) {
+    for (const [key] of threadCallEntries(context)) {
+      mergedToolCalls.delete(key);
+      injectedToolBindings.delete(key);
+    }
+    pendingInjectedCalls.delete(context?.threadId ?? "");
+  }"""
+
+MESSAGE_STREAMS_CLEAR_REPLACED = """
+  function clearThreadCalls(context) {
+    for (const [key] of threadCallEntries(context)) {
+      mergedToolCalls.delete(key);
+      injectedToolBindings.delete(key);
+    }
+    pendingInjectedCalls.delete(context?.threadId ?? "");
+    // PRIME_AGENT_MESSAGE_STREAMS: drop any stale keyed assistant stream so a
+    // new turn never appends into a previous turn's stream. Normal turn ends
+    // already closed it (flushOpenTurnWork); this only matters after an
+    // abnormal stop where no close was emitted.
+    primeAssistantStreamsByThread.delete(context?.threadId ?? "");
+  }"""
+
+MESSAGE_STREAMS_FLUSH_ANCHOR = """
+  function flushOpenTurnWork(context, status) {
+    return [
+      closeThoughtStream(),
+      closeAssistantStream(),
+      ...drainOpenToolCalls(context, status)
+    ];
+  }"""
+
+MESSAGE_STREAMS_FLUSH_REPLACED = """
+  function flushOpenTurnWork(context, status) {
+    return [
+      closeThoughtStream(),
+      ...closeAssistantMessageStreams(context),
+      closeAssistantStream(),
+      ...drainOpenToolCalls(context, status)
+    ];
+  }"""
+
+MESSAGE_STREAMS_TOOL_FLUSH_ANCHOR = """        const event = withDialectIdentity(parsed.data);
+        const flush = [closeThoughtStream(), closeAssistantStream()];"""
+
+MESSAGE_STREAMS_TOOL_FLUSH_REPLACED = """        const event = withDialectIdentity(parsed.data);
+        const flush = [closeThoughtStream(), ...closeAssistantMessageStreams(context), closeAssistantStream()];"""
+
+MESSAGE_STREAMS_ERROR_ANCHOR = """
+    const errorEnvelope = errorEnvelopeSchema.safeParse(event);
+    if (errorEnvelope.success) {
+      clearThreadCalls(context);
+      return [
+        {
+          kind: "provider.error","""
+
+MESSAGE_STREAMS_ERROR_REPLACED = """
+    const errorEnvelope = errorEnvelopeSchema.safeParse(event);
+    if (errorEnvelope.success) {
+      // PRIME_AGENT_MESSAGE_STREAMS: finalize the open keyed stream under the
+      // dying turn before the error settles it.
+      const primeAgentStreamCloses = closeAssistantMessageStreams(context);
+      clearThreadCalls(context);
+      return [
+        ...primeAgentStreamCloses,
+        {
+          kind: "provider.error","""
+
+HEADER_RULE = "=" * 76
 
 def sdk_package_json() -> dict:
     pkg = ROOT / "node_modules" / "@get-bb" / "plugin-sdk" / "package.json"
@@ -901,6 +1100,36 @@ def build_patched_source(dialect_source: str, sdk_source: str) -> str:
             LOAD_FAILURE_CATCH_ANCHOR,
             LOAD_FAILURE_CATCH_REPLACED,
         ),
+        (
+            "message-stream state helpers",
+            MESSAGE_STREAMS_STATE_ANCHOR,
+            MESSAGE_STREAMS_STATE_REPLACED,
+        ),
+        (
+            "agent_message_chunk case",
+            MESSAGE_STREAMS_CHUNK_ANCHOR,
+            MESSAGE_STREAMS_CHUNK_REPLACED,
+        ),
+        (
+            "clearThreadCalls registry cleanup",
+            MESSAGE_STREAMS_CLEAR_ANCHOR,
+            MESSAGE_STREAMS_CLEAR_REPLACED,
+        ),
+        (
+            "flushOpenTurnWork",
+            MESSAGE_STREAMS_FLUSH_ANCHOR,
+            MESSAGE_STREAMS_FLUSH_REPLACED,
+        ),
+        (
+            "tool_call stream flush",
+            MESSAGE_STREAMS_TOOL_FLUSH_ANCHOR,
+            MESSAGE_STREAMS_TOOL_FLUSH_REPLACED,
+        ),
+        (
+            "provider.error stream close",
+            MESSAGE_STREAMS_ERROR_ANCHOR,
+            MESSAGE_STREAMS_ERROR_REPLACED,
+        ),
     ):
         if patched.count(anchor) != 1:
             raise SystemExit(
@@ -912,6 +1141,8 @@ def build_patched_source(dialect_source: str, sdk_source: str) -> str:
         raise SystemExit("post-patch invariant failed: V3 marker missing")
     if "PRIME_AGENT_KEEP_ALIVE" not in patched:
         raise SystemExit("post-patch invariant failed: keep-alive patch missing")
+    if "PRIME_AGENT_MESSAGE_STREAMS" not in patched:
+        raise SystemExit("post-patch invariant failed: message-streams patch missing")
     return patched
 
 
