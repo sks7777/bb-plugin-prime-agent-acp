@@ -2,12 +2,14 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
-import { chmodSync, copyFileSync, existsSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { type BbPluginApi, type PluginCliResult } from "@get-bb/plugin-sdk";
+
+import { resolvePrimeAgentDir } from "./lib/agent-dir.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -55,6 +57,30 @@ function installLauncherOnPath(): string {
   return `WARNING: could not install ${LAUNCHER_NAME} launcher onto PATH; threads on this machine will not start`;
 }
 
+// Install the bundled /bb-attach prime-agent extension into the agent's
+// extensions dir. Never overwrites an existing file: the user may have
+// iterated on the installed copy. Path/git installs carry the source next to
+// server.ts; marketplace installs ship only dist/, so report the manual step.
+function resolveBundledExtensionPath(): string {
+  const local = new URL("./prime-agent-extension/bb-attach.ts", import.meta.url);
+  if (existsSync(local)) return fileURLToPath(local);
+  return fileURLToPath(new URL("../prime-agent-extension/bb-attach.ts", import.meta.url));
+}
+
+function installBbAttachExtension(): string {
+  const target = path.join(resolvePrimeAgentDir(), "extensions", "bb-attach.ts");
+  if (existsSync(target)) {
+    return `bb-attach extension already present at ${target} (left untouched)`;
+  }
+  const source = resolveBundledExtensionPath();
+  if (!existsSync(source)) {
+    return `WARNING: bundled bb-attach extension not found in this install layout; copy prime-agent-extension/bb-attach.ts to ${target} manually`;
+  }
+  mkdirSync(path.dirname(target), { recursive: true });
+  copyFileSync(source, target);
+  return `bb-attach extension installed at ${target}`;
+}
+
 // Resolve the installed prime-agent binary via PATH (the launcher execs the
 // binary for ACP runs only; management commands must call the binary itself).
 async function resolvePrimeAgentBinary(): Promise<string | null> {
@@ -90,7 +116,7 @@ interface AcpSessionRegistryEntry {
 }
 
 interface PendingAttachRecord {
-  version: 1;
+  version: typeof PRIME_AGENT_ATTACH_RECORD_VERSION;
   threadId: string | null;
   acpSessionId: string;
   sessionFile: string;
@@ -113,12 +139,6 @@ type SpawnEnvironment =
       hostId?: string;
     }
   | { type: "project-default" };
-
-function resolvePrimeAgentDir(): string {
-  const configured = process.env["PI_CODING_AGENT_DIR"]?.trim();
-  if (configured !== undefined && configured.length > 0) return configured;
-  return path.join(homedir(), ".prime", "agent");
-}
 
 function expandTilde(value: string): string {
   if (value === "~") return homedir();
@@ -262,7 +282,6 @@ async function latestSessionFileForCwd(
 }
 
 function resolveSpawnEnvironment(
-  mode: "fork" | "load",
   sessionCwd: string | null,
   option: string | undefined,
   localHostId: string | undefined,
@@ -395,7 +414,7 @@ async function runPrimeAgentAttach(
   }
 
   const record: PendingAttachRecord = {
-    version: 1,
+    version: PRIME_AGENT_ATTACH_RECORD_VERSION,
     threadId,
     acpSessionId,
     sessionFile,
@@ -460,7 +479,7 @@ async function runPrimeAgentAttach(
     const connected = hosts.filter((host) => host.status === "connected");
     if (connected.length === 1) localHostId = connected[0].id;
   }
-  const environment = resolveSpawnEnvironment(mode, header.cwd, environmentFlag, localHostId);
+  const environment = resolveSpawnEnvironment(header.cwd, environmentFlag, localHostId);
   try {
     const spawnArgs = {
       projectId,
@@ -711,9 +730,10 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           const { stdout, stderr } = await execFileAsync(launcherPath, ["--install", "--yes"]);
           const launcherMsg = installLauncherOnPath();
+          const extensionMsg = installBbAttachExtension();
           return {
             exitCode: 0,
-            stdout: `${stdout || stderr || "Prime Agent installed."}\n${launcherMsg}`,
+            stdout: `${stdout || stderr || "Prime Agent installed."}\n${launcherMsg}\n${extensionMsg}`,
             stderr: "",
           };
         } catch (err: any) {

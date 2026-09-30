@@ -33,6 +33,7 @@ never hand-edit vendor/provider-bridge-acp.js.
 """
 import datetime
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -310,9 +311,9 @@ ATTACH_HELPERS = r"""
 // ============================================================================
 
 var primeAgentBridgeDataDir;
+var primeAgentPluginId;
 var PRIME_AGENT_ATTACH_RECORD_VERSION = 1;
 var PRIME_AGENT_ATTACH_DEFAULT_TTL_MS = 10 * 60 * 1000;
-var PRIME_AGENT_ATTACH_UNKEYED_TTL_MS = 90 * 1000;
 var PRIME_AGENT_REPLAY_MAX_DELTAS = 400;
 var PRIME_AGENT_REPLAY_MAX_TOTAL_CHARS = 400 * 1024;
 var PRIME_AGENT_REPLAY_MAX_TEXT_CHARS = 8000;
@@ -324,9 +325,11 @@ function primeAgentPendingAttachPaths() {
   if (primeAgentBridgeDataDir !== void 0 && primeAgentBridgeDataDir !== "") {
     paths.push(path2.join(primeAgentBridgeDataDir, "pending-attach.json"));
   }
-  // Fallback to the canonical bridge-data location so a dataDir mismatch
-  // between the CLI writer and this worker can never strand a record.
-  paths.push(path2.join(os.homedir(), ".bb", "plugins", "prime-agent-acp", "bridge-data", "pending-attach.json"));
+  // Fallbacks for a dataDir mismatch between the CLI writer and this worker:
+  // mirror the writer's attachStoreDir resolution (BB_DATA_DIR -> per-plugin
+  // bridge-data), then the canonical default location. Never strand a record.
+  const bbBase = process.env.BB_DATA_DIR?.trim() || path2.join(os.homedir(), ".bb");
+  paths.push(path2.join(bbBase, "plugins", primeAgentPluginId ?? "prime-agent-acp", "bridge-data", "pending-attach.json"));
   return [...new Set(paths)];
 }
 
@@ -398,7 +401,10 @@ function primeAgentAttachEligible(record, args) {
   if (record.mode === "load" && unkeyed) return false;
   if (!unkeyed && record.threadId !== args.threadId) return false;
   if (typeof record.createdAt !== "number") return false;
-  const ttl = unkeyed ? PRIME_AGENT_ATTACH_UNKEYED_TTL_MS : typeof record.ttlMs === "number" ? record.ttlMs : PRIME_AGENT_ATTACH_DEFAULT_TTL_MS;
+  // The writer always stamps ttlMs (keyed or unkeyed); trust the record and
+  // keep the constant only as a fallback for malformed records so the TTL
+  // contract cannot drift between the CLI writer and this consumer.
+  const ttl = typeof record.ttlMs === "number" ? record.ttlMs : PRIME_AGENT_ATTACH_DEFAULT_TTL_MS;
   if (Date.now() - record.createdAt > ttl) return false;
   const recordCwd = typeof record.cwd === "string" && record.cwd !== "" ? record.cwd : void 0;
   // session/fork and session/load enforce the session workspace on the agent
@@ -780,6 +786,7 @@ BRIDGE_DEF_REPLACED = """var experimental_providerBridge = experimental_definePr
   handleLine,
   start: (context) => {
     primeAgentBridgeDataDir = primeAgentIsRecord(context) && typeof context.dataDir === "string" && context.dataDir !== "" ? context.dataDir : void 0;
+    primeAgentPluginId = primeAgentIsRecord(context) && typeof context.pluginId === "string" && context.pluginId !== "" ? context.pluginId : void 0;
   },
   onClose: () => {"""
 
@@ -888,6 +895,11 @@ MESSAGE_STREAMS_STATE_REPLACED = MESSAGE_STREAMS_STATE_ANCHOR + """
     primeAssistantStreamsByThread.delete(threadId);
     return [{ kind: "item.textClose", key: open.key, channel: "agentMessage" }];
   }
+  // Shared by the tool_call flush and flushOpenTurnWork so the close sequence
+  // cannot drift between the two call sites.
+  function closeOpenStreams(context) {
+    return [closeThoughtStream(), ...closeAssistantMessageStreams(context), closeAssistantStream()];
+  }
   function primeAgentAssistantTextDeltas(update, text, context, rawEvent) {
     const messageId = primeAgentAssistantMessageId(update);
     const fallback = noTurnFallbackFor(rawEvent);
@@ -905,8 +917,7 @@ MESSAGE_STREAMS_STATE_REPLACED = MESSAGE_STREAMS_STATE_ANCHOR + """
     }
     let open = primeAssistantStreamsByThread.get(threadId);
     if (open !== void 0 && open.messageId !== messageId) {
-      primeAssistantStreamsByThread.delete(threadId);
-      deltas.push({ kind: "item.textClose", key: open.key, channel: "agentMessage" });
+      deltas.push(...closeAssistantMessageStreams(context));
       open = void 0;
     }
     let key = open?.key;
@@ -989,9 +1000,7 @@ MESSAGE_STREAMS_FLUSH_ANCHOR = """
 MESSAGE_STREAMS_FLUSH_REPLACED = """
   function flushOpenTurnWork(context, status) {
     return [
-      closeThoughtStream(),
-      ...closeAssistantMessageStreams(context),
-      closeAssistantStream(),
+      ...closeOpenStreams(context),
       ...drainOpenToolCalls(context, status)
     ];
   }"""
@@ -1000,7 +1009,7 @@ MESSAGE_STREAMS_TOOL_FLUSH_ANCHOR = """        const event = withDialectIdentity
         const flush = [closeThoughtStream(), closeAssistantStream()];"""
 
 MESSAGE_STREAMS_TOOL_FLUSH_REPLACED = """        const event = withDialectIdentity(parsed.data);
-        const flush = [closeThoughtStream(), ...closeAssistantMessageStreams(context), closeAssistantStream()];"""
+        const flush = closeOpenStreams(context);"""
 
 MESSAGE_STREAMS_ERROR_ANCHOR = """
     const errorEnvelope = errorEnvelopeSchema.safeParse(event);
@@ -1155,12 +1164,32 @@ def syntax_check(path: Path) -> None:
             raise SystemExit(f"syntax check failed:\n{result.stderr}")
 
 
+def check_attach_contract() -> None:
+    """Fail loudly when the writer (server.ts) and the bridge consumer drift.
+
+    The pending-attach record version is a durable file-format contract defined
+    in both places; a silent mismatch makes the consumer reject every record
+    and attach no-ops without an error.
+    """
+    server_source = (ROOT / "server.ts").read_text(encoding="utf-8")
+    writer = re.search(r"PRIME_AGENT_ATTACH_RECORD_VERSION = (\d+)", server_source)
+    consumer = re.search(r"PRIME_AGENT_ATTACH_RECORD_VERSION = (\d+)", ATTACH_HELPERS)
+    if writer is None or consumer is None or writer.group(1) != consumer.group(1):
+        raise SystemExit(
+            "PRIME_AGENT_ATTACH_RECORD_VERSION mismatch between server.ts writer "
+            f"({writer.group(1) if writer else 'missing'}) and the injected consumer "
+            f"({consumer.group(1) if consumer else 'missing'}); the consumer would "
+            "silently reject records"
+        )
+
+
 def main() -> None:
     sdk_pkg = sdk_package_json()
     sdk_version = str(sdk_pkg.get("version", "unknown"))
     dialect_source = DIALECT.read_text(encoding="utf-8")
     if "primeAgentSessionInfoActions" not in dialect_source:
         raise SystemExit("dialect source does not define primeAgentSessionInfoActions")
+    check_attach_contract()
 
     if "--check" in sys.argv:
         # Verify the vendored file matches what this script would generate from

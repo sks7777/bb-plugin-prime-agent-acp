@@ -7,31 +7,61 @@ import readline from "node:readline";
 
 const INSTALL_URL = "https://app.primeintellect.ai/prime-agent/install.sh";
 
-// PRIME-27/.env: load API keys from the prime-agent project .env.local into the
-// child environment. bb GUI processes have no shell rc, so keys like
-// OLLAMA_API_KEY / LLAMA_CLOUD_API_KEY would otherwise be invisible to
-// prime-agent extensions (e.g. pi-web-search). File values WIN over inherited
-// env so .env.local edits are always picked up; missing file is not an error.
-function loadProjectEnvLocal() {
-  const envPath = path.join(homedir(), "Development", "prime-agent", ".env.local");
-  let raw;
-  try {
-    raw = readFileSync(envPath, "utf8");
-  } catch {
-    return;
-  }
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const k = trimmed.slice(0, eq).trim();
-    let v = trimmed.slice(eq + 1).trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-    if (k) process.env[k] = v;
+// PRIME-27/.env: load API keys for prime-agent extensions (OLLAMA_API_KEY,
+// LLAMA_CLOUD_API_KEY, ...) that bb GUI processes never inherit from a shell
+// rc. Sources, in priority order: PRIME_AGENT_ENV_FILE (explicit), the
+// agent-dir .env.local, and the prime-agent project checkout. Inherited env
+// always wins: file values only FILL missing vars, so bb-provided credentials
+// are never silently replaced, and startup-affecting vars are skipped
+// entirely so an agent-writable workspace file can never hijack this child
+// (PRIME_AGENT_BIN, NODE_OPTIONS, preload/library paths, ...). A missing file
+// is not an error.
+const PRIME_AGENT_ENV_SKIP_KEYS = new Set([
+  "PRIME_AGENT_BIN",
+  "PATH",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "BASH_ENV",
+  "ENV",
+  "PYTHONHOME",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+]);
+
+function loadPrimeAgentEnvFiles() {
+  const explicit = process.env.PRIME_AGENT_ENV_FILE?.trim();
+  const candidates = [
+    explicit && explicit.length > 0 ? explicit : undefined,
+    path.join(homedir(), ".prime", "agent", ".env.local"),
+    path.join(homedir(), "Development", "prime-agent", ".env.local"),
+  ].filter(Boolean);
+  for (const envPath of [...new Set(candidates)]) {
+    let raw;
+    try {
+      raw = readFileSync(envPath, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const k = trimmed.slice(0, eq).trim();
+      let v = trimmed.slice(eq + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+      if (!k || PRIME_AGENT_ENV_SKIP_KEYS.has(k)) continue;
+      if (process.env[k] !== undefined) continue;
+      process.env[k] = v;
+    }
   }
 }
-loadProjectEnvLocal();
+loadPrimeAgentEnvFiles();
 
 function findPrimeAgentBinary() {
   const home = homedir();

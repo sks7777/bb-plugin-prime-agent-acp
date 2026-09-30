@@ -16,7 +16,6 @@
 //     this plugin's host data dir, so the composer can list them without
 //     touching prime-agent's own tree.
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import path from "node:path";
 
 import {
@@ -28,16 +27,11 @@ import {
   experimental_nativeRootsHostContract,
 } from "@get-bb/plugin-sdk/host";
 
+import { resolvePrimeAgentDir } from "./lib/agent-dir.js";
+
 export { experimental_providerBridge };
 
 const PROVIDER_ID = "acp-prime-agent";
-
-/** The agent config dir; honors PI_CODING_AGENT_DIR, else `~/.prime/agent`. */
-function resolvePrimeAgentDir(): string {
-  const configured = process.env["PI_CODING_AGENT_DIR"]?.trim();
-  if (configured !== undefined && configured.length > 0) return configured;
-  return path.join(homedir(), ".prime", "agent");
-}
 
 /** Directories under the extensions root that never hold extension sources. */
 const SKIPPED_EXTENSION_DIRS = new Set(["node_modules", "dist", "vendor", "__tests__"]);

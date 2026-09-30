@@ -4982,6 +4982,13 @@ var OPENCODE_ACP_DIALECT = {
 //   heartbeatsChanged -> no-op, bb has no provider-agnostic heartbeat surface
 //
 // Intentionally ignored prime-agent meta fields (no bb surface, no action):
+//   extensionNotify: { message, type } mirrors the companion
+//                   agent_message_chunk that prime-agent publishes for every
+//                   ui.notify (see notifyMessage in acp-mode.ts); the chunk is
+//                   the rendering surface (own bubble since
+//                   PRIME_AGENT_MESSAGE_STREAMS), so mapping this meta too
+//                   would double-render. The notify type (info/warning/error)
+//                   is intentionally not exposed.
 //   terminalQuiescenceExpected: transient prompt-boundary marker tied to
 //                   turn settlement; the completion update already puts the
 //                   quiescence counters into the autonomous payload.
@@ -5014,6 +5021,20 @@ function primeAgentIsRecord(value) {
 }
 
 var primeAgentGoalStatusByThread = /* @__PURE__ */ new Map();
+
+// Close-only info rows (cwd, goal, autonomous, mode, auto-retry, refinement)
+// need a fresh delta key per emission: bb's ingest remembers the settled key
+// of every providerItemId-keyed item.close and silently drops any later close
+// reusing it, so a stable per-thread key would render only the first row per
+// session (keep-alive session reuse never resets it). The counter makes each
+// row unique; delegation rows keep their open+close pair keys and the
+// agent-message row keeps its per-toolCallId dedupe key on purpose.
+var primeAgentInfoRowCounterByThread = /* @__PURE__ */ new Map();
+function primeAgentInfoRowKey(threadId, label) {
+  const n = (primeAgentInfoRowCounterByThread.get(threadId) ?? 0) + 1;
+  primeAgentInfoRowCounterByThread.set(threadId, n);
+  return `prime-agent-${label}-${threadId}-${n}`;
+}
 
 // Delegation lifecycle dedupe (per thread): prime-agent re-sends the full
 // subagent list on every session_info_update, so without dedupe each tick
@@ -5112,6 +5133,113 @@ function primeAgentSessionNew(meta, context) {
   return void 0;
 }
 
+// Extracted from primeAgentSessionInfoActions (the function grew to a repo
+// outlier after the plan-code mode and auto-retry rows landed inline).
+function primeAgentPlanCodeActions(planCode, threadId) {
+  const actions = [];
+  const mode = planCode.mode === "plan" || planCode.mode === "code" || planCode.mode === "debug" ? planCode.mode : void 0;
+  const executing = planCode.executing === true;
+  const todos = Array.isArray(planCode.todos) ? planCode.todos.filter((todo) => primeAgentIsRecord(todo) && typeof todo.step === "number" && typeof todo.text === "string" && typeof todo.completed === "boolean") : [];
+  const completedSteps = todos.filter((todo) => todo.completed).length;
+  const totalSteps = todos.length;
+  const payload = mode === void 0 ? null : {
+    mode,
+    executing,
+    completedSteps,
+    totalSteps
+  };
+  const signature = JSON.stringify(payload);
+  const previousSignature = primeAgentModeStateByThread.get(threadId);
+  if (previousSignature !== signature) {
+    primeAgentModeStateByThread.set(threadId, signature);
+    actions.push({ op: "modeState", payload });
+    // Transition row: entering/leaving a mode and plan progress changes are
+    // worth a row; identical repeats are already deduped by the signature.
+    const previousPayload = previousSignature === void 0 ? null : JSON.parse(previousSignature);
+    const previousMode = primeAgentIsRecord(previousPayload) ? previousPayload.mode : void 0;
+    const progress = totalSteps > 0 ? `${completedSteps}/${totalSteps}` : void 0;
+    if (mode === void 0) {
+      if (previousMode !== void 0) {
+        actions.push({
+          op: "info",
+          key: primeAgentInfoRowKey(threadId, "mode"),
+          kind: PRIME_AGENT_MODE_EXTENSION_KIND,
+          status: "completed",
+          pendingLabel: "Changing mode",
+          completedLabel: "Exited mode",
+          icon: "RotateCcw",
+          payload: { transition: "exited" }
+        });
+      }
+    } else if (previousMode !== mode) {
+      actions.push({
+        op: "info",
+        key: primeAgentInfoRowKey(threadId, "mode"),
+        kind: PRIME_AGENT_MODE_EXTENSION_KIND,
+        status: "completed",
+        pendingLabel: "Changing mode",
+        completedLabel: mode === "plan" ? "Entered plan mode" : mode === "code" ? "Entered code mode" : "Entered debug mode",
+        icon: mode === "plan" ? "Beaker" : mode === "code" ? "Code" : "Bug",
+        payload: { transition: "entered", mode }
+      });
+    } else if (executing && progress !== void 0) {
+      actions.push({
+        op: "info",
+        key: primeAgentInfoRowKey(threadId, "mode"),
+        kind: PRIME_AGENT_MODE_EXTENSION_KIND,
+        status: "completed",
+        pendingLabel: "Executing plan",
+        completedLabel: `Executing plan ${progress}`,
+        icon: "Repeat",
+        payload: { transition: "progress", mode, detail: progress }
+      });
+    }
+  }
+ 
+  return actions;
+}
+
+// Extracted from primeAgentSessionInfoActions (the function grew to a repo
+// outlier after the plan-code mode and auto-retry rows landed inline).
+function primeAgentAutoRetryActions(autoRetry, threadId) {
+  const actions = [];
+  const retry = autoRetry;
+  const phase = retry.phase === "waiting" ? "waiting" : retry.phase === "recovered" ? "recovered" : "exhausted";
+  const reasonText = typeof retry.reason === "string" && retry.reason.length > 0 ? retry.reason : "provider error";
+  const attemptText = typeof retry.attempt === "number" ? ` (attempt ${retry.attempt}${typeof retry.maxAttempts === "number" ? `/${retry.maxAttempts}` : ""})` : "";
+  const waitText = typeof retry.delayMs === "number" && retry.delayMs > 0 ? `, next in ${Math.round(retry.delayMs / 1000)}s` : "";
+  const detail = typeof retry.errorMessage === "string" && retry.errorMessage.length > 0 ? retry.errorMessage : void 0;
+  const labels = phase === "waiting"
+    ? { pendingLabel: `Retrying provider${attemptText}`, completedLabel: `Retrying provider${attemptText}` }
+    : phase === "recovered"
+      ? { pendingLabel: "Provider recovered", completedLabel: "Provider recovered" }
+      : { pendingLabel: "Provider retries exhausted", completedLabel: "Provider retries exhausted" };
+  const restored = typeof retry.restoredModel === "string" ? ` (restored ${retry.restoredModel})` : "";
+  actions.push({
+    op: "info",
+    key: primeAgentInfoRowKey(threadId, "auto-retry"),
+    kind: PRIME_AGENT_AUTO_RETRY_EXTENSION_KIND,
+    status: phase === "exhausted" ? "failed" : "completed",
+    pendingLabel: labels.pendingLabel,
+    completedLabel: `${labels.completedLabel}${restored}`,
+    icon: phase === "waiting" ? "RefreshCw" : phase === "recovered" ? "Check" : "CircleAlert",
+    title: detail ? `${reasonText}: ${detail}` : `${reasonText}${waitText}`,
+    detail,
+    payload: {
+      phase,
+      ...(typeof retry.attempt === "number" ? { attempt: retry.attempt } : {}),
+      ...(typeof retry.maxAttempts === "number" ? { maxAttempts: retry.maxAttempts } : {}),
+      ...(typeof retry.delayMs === "number" ? { delayMs: retry.delayMs } : {}),
+      ...(typeof retry.reason === "string" ? { reason: retry.reason } : {}),
+      ...(typeof retry.backupModel === "string" ? { backupModel: retry.backupModel } : {}),
+      ...(typeof retry.restoredModel === "string" ? { restoredModel: retry.restoredModel } : {}),
+      ...(detail ? { errorMessage: detail } : {})
+    }
+  });
+ 
+  return actions;
+}
+
 function primeAgentSessionInfoActions(update, context) {
   const meta = primeAgentIsRecord(update) ? update._meta : void 0;
   const namespaced = primeAgentIsRecord(meta) ? meta[PRIME_AGENT_META_NAMESPACE] : void 0;
@@ -5126,7 +5254,7 @@ function primeAgentSessionInfoActions(update, context) {
     primeAgentPendingCwdByThread.delete(threadId);
     actions.push({
       op: "info",
-      key: `prime-agent-cwd-${threadId}`,
+      key: primeAgentInfoRowKey(threadId, "cwd"),
       kind: PRIME_AGENT_CWD_EXTENSION_KIND,
       status: "completed",
       pendingLabel: "Checking working directory",
@@ -5229,7 +5357,7 @@ function primeAgentSessionInfoActions(update, context) {
         };
         actions.push({
           op: "info",
-          key: `prime-agent-goal-${threadId}`,
+          key: primeAgentInfoRowKey(threadId, "goal"),
           kind: PRIME_AGENT_GOAL_EXTENSION_KIND,
           status: transition === "error" ? "failed" : "completed",
           pendingLabel: "Goal active",
@@ -5277,7 +5405,7 @@ function primeAgentSessionInfoActions(update, context) {
       const failed = gateFailure !== void 0 || limitReason !== void 0;
       actions.push({
         op: "info",
-        key: `prime-agent-autonomous-${threadId}`,
+        key: primeAgentInfoRowKey(threadId, "autonomous"),
         kind: PRIME_AGENT_AUTONOMOUS_EXTENSION_KIND,
         status: failed ? "failed" : "completed",
         pendingLabel: "Autonomous continuations",
@@ -5290,100 +5418,10 @@ function primeAgentSessionInfoActions(update, context) {
     }
   }
   if (primeAgentIsRecord(namespaced.planCode)) {
-    const planCode = namespaced.planCode;
-    const mode = planCode.mode === "plan" || planCode.mode === "code" || planCode.mode === "debug" ? planCode.mode : void 0;
-    const executing = planCode.executing === true;
-    const todos = Array.isArray(planCode.todos) ? planCode.todos.filter((todo) => primeAgentIsRecord(todo) && typeof todo.step === "number" && typeof todo.text === "string" && typeof todo.completed === "boolean") : [];
-    const completedSteps = todos.filter((todo) => todo.completed).length;
-    const totalSteps = todos.length;
-    const payload = mode === void 0 ? null : {
-      mode,
-      executing,
-      completedSteps,
-      totalSteps
-    };
-    const signature = JSON.stringify(payload);
-    const previousSignature = primeAgentModeStateByThread.get(threadId);
-    if (previousSignature !== signature) {
-      primeAgentModeStateByThread.set(threadId, signature);
-      actions.push({ op: "modeState", payload });
-      // Transition row: entering/leaving a mode and plan progress changes are
-      // worth a row; identical repeats are already deduped by the signature.
-      const previousPayload = previousSignature === void 0 ? null : JSON.parse(previousSignature);
-      const previousMode = primeAgentIsRecord(previousPayload) ? previousPayload.mode : void 0;
-      const progress = totalSteps > 0 ? `${completedSteps}/${totalSteps}` : void 0;
-      if (mode === void 0) {
-        if (previousMode !== void 0) {
-          actions.push({
-            op: "info",
-            key: `prime-agent-mode-${threadId}`,
-            kind: PRIME_AGENT_MODE_EXTENSION_KIND,
-            status: "completed",
-            pendingLabel: "Changing mode",
-            completedLabel: "Exited mode",
-            icon: "RotateCcw",
-            payload: { transition: "exited" }
-          });
-        }
-      } else if (previousMode !== mode) {
-        actions.push({
-          op: "info",
-          key: `prime-agent-mode-${threadId}`,
-          kind: PRIME_AGENT_MODE_EXTENSION_KIND,
-          status: "completed",
-          pendingLabel: "Changing mode",
-          completedLabel: mode === "plan" ? "Entered plan mode" : mode === "code" ? "Entered code mode" : "Entered debug mode",
-          icon: mode === "plan" ? "Beaker" : mode === "code" ? "Code" : "Bug",
-          payload: { transition: "entered", mode }
-        });
-      } else if (executing && progress !== void 0) {
-        actions.push({
-          op: "info",
-          key: `prime-agent-mode-${threadId}`,
-          kind: PRIME_AGENT_MODE_EXTENSION_KIND,
-          status: "completed",
-          pendingLabel: "Executing plan",
-          completedLabel: `Executing plan ${progress}`,
-          icon: "Repeat",
-          payload: { transition: "progress", mode, detail: progress }
-        });
-      }
-    }
+    actions.push(...primeAgentPlanCodeActions(namespaced.planCode, threadId));
   }
   if (primeAgentIsRecord(namespaced.autoRetry)) {
-    const retry = namespaced.autoRetry;
-    const phase = retry.phase === "waiting" ? "waiting" : retry.phase === "recovered" ? "recovered" : "exhausted";
-    const reasonText = typeof retry.reason === "string" && retry.reason.length > 0 ? retry.reason : "provider error";
-    const attemptText = typeof retry.attempt === "number" ? ` (attempt ${retry.attempt}${typeof retry.maxAttempts === "number" ? `/${retry.maxAttempts}` : ""})` : "";
-    const waitText = typeof retry.delayMs === "number" && retry.delayMs > 0 ? `, next in ${Math.round(retry.delayMs / 1000)}s` : "";
-    const detail = typeof retry.errorMessage === "string" && retry.errorMessage.length > 0 ? retry.errorMessage : void 0;
-    const labels = phase === "waiting"
-      ? { pendingLabel: `Retrying provider${attemptText}`, completedLabel: `Retrying provider${attemptText}` }
-      : phase === "recovered"
-        ? { pendingLabel: "Provider recovered", completedLabel: "Provider recovered" }
-        : { pendingLabel: "Provider retries exhausted", completedLabel: "Provider retries exhausted" };
-    const restored = typeof retry.restoredModel === "string" ? ` (restored ${retry.restoredModel})` : "";
-    actions.push({
-      op: "info",
-      key: `prime-agent-auto-retry-${threadId}`,
-      kind: PRIME_AGENT_AUTO_RETRY_EXTENSION_KIND,
-      status: phase === "exhausted" ? "failed" : "completed",
-      pendingLabel: labels.pendingLabel,
-      completedLabel: `${labels.completedLabel}${restored}`,
-      icon: phase === "waiting" ? "RefreshCw" : phase === "recovered" ? "Check" : "CircleAlert",
-      title: detail ? `${reasonText}: ${detail}` : `${reasonText}${waitText}`,
-      detail,
-      payload: {
-        phase,
-        ...(typeof retry.attempt === "number" ? { attempt: retry.attempt } : {}),
-        ...(typeof retry.maxAttempts === "number" ? { maxAttempts: retry.maxAttempts } : {}),
-        ...(typeof retry.delayMs === "number" ? { delayMs: retry.delayMs } : {}),
-        ...(typeof retry.reason === "string" ? { reason: retry.reason } : {}),
-        ...(typeof retry.backupModel === "string" ? { backupModel: retry.backupModel } : {}),
-        ...(typeof retry.restoredModel === "string" ? { restoredModel: retry.restoredModel } : {}),
-        ...(detail ? { errorMessage: detail } : {})
-      }
-    });
+    actions.push(...primeAgentAutoRetryActions(namespaced.autoRetry, threadId));
   }
   if (primeAgentIsRecord(namespaced.refinement)) {
     const refinement = namespaced.refinement;
@@ -5399,7 +5437,7 @@ function primeAgentSessionInfoActions(update, context) {
     const summary = summaryParts.join(" \u2014 ");
     actions.push({
       op: "info",
-      key: "prime-agent-refinement",
+      key: primeAgentInfoRowKey(threadId, "refinement"),
       kind: PRIME_AGENT_REFINEMENT_EXTENSION_KIND,
       status: failed ? "failed" : "completed",
       pendingLabel: failed ? "Harness refinement failed" : "Refining harness",
@@ -6161,6 +6199,11 @@ function createAcpDeltaTranslator(options = {}) {
     primeAssistantStreamsByThread.delete(threadId);
     return [{ kind: "item.textClose", key: open.key, channel: "agentMessage" }];
   }
+  // Shared by the tool_call flush and flushOpenTurnWork so the close sequence
+  // cannot drift between the two call sites.
+  function closeOpenStreams(context) {
+    return [closeThoughtStream(), ...closeAssistantMessageStreams(context), closeAssistantStream()];
+  }
   function primeAgentAssistantTextDeltas(update, text, context, rawEvent) {
     const messageId = primeAgentAssistantMessageId(update);
     const fallback = noTurnFallbackFor(rawEvent);
@@ -6178,8 +6221,7 @@ function createAcpDeltaTranslator(options = {}) {
     }
     let open = primeAssistantStreamsByThread.get(threadId);
     if (open !== void 0 && open.messageId !== messageId) {
-      primeAssistantStreamsByThread.delete(threadId);
-      deltas.push({ kind: "item.textClose", key: open.key, channel: "agentMessage" });
+      deltas.push(...closeAssistantMessageStreams(context));
       open = void 0;
     }
     let key = open?.key;
@@ -6496,9 +6538,7 @@ function createAcpDeltaTranslator(options = {}) {
   }
   function flushOpenTurnWork(context, status) {
     return [
-      closeThoughtStream(),
-      ...closeAssistantMessageStreams(context),
-      closeAssistantStream(),
+      ...closeOpenStreams(context),
       ...drainOpenToolCalls(context, status)
     ];
   }
@@ -6537,7 +6577,7 @@ function createAcpDeltaTranslator(options = {}) {
           return suppressedUnhandled(rawEvent);
         }
         const event = withDialectIdentity(parsed.data);
-        const flush = [closeThoughtStream(), ...closeAssistantMessageStreams(context), closeAssistantStream()];
+        const flush = closeOpenStreams(context);
         const announcedKey = callKey(context, event.toolCallId);
         const bound = bindAnnouncedCall(context, event);
         if (bound !== void 0) {
@@ -9581,9 +9621,9 @@ setInterval(() => {
 // ============================================================================
 
 var primeAgentBridgeDataDir;
+var primeAgentPluginId;
 var PRIME_AGENT_ATTACH_RECORD_VERSION = 1;
 var PRIME_AGENT_ATTACH_DEFAULT_TTL_MS = 10 * 60 * 1000;
-var PRIME_AGENT_ATTACH_UNKEYED_TTL_MS = 90 * 1000;
 var PRIME_AGENT_REPLAY_MAX_DELTAS = 400;
 var PRIME_AGENT_REPLAY_MAX_TOTAL_CHARS = 400 * 1024;
 var PRIME_AGENT_REPLAY_MAX_TEXT_CHARS = 8000;
@@ -9595,9 +9635,11 @@ function primeAgentPendingAttachPaths() {
   if (primeAgentBridgeDataDir !== void 0 && primeAgentBridgeDataDir !== "") {
     paths.push(path2.join(primeAgentBridgeDataDir, "pending-attach.json"));
   }
-  // Fallback to the canonical bridge-data location so a dataDir mismatch
-  // between the CLI writer and this worker can never strand a record.
-  paths.push(path2.join(os.homedir(), ".bb", "plugins", "prime-agent-acp", "bridge-data", "pending-attach.json"));
+  // Fallbacks for a dataDir mismatch between the CLI writer and this worker:
+  // mirror the writer's attachStoreDir resolution (BB_DATA_DIR -> per-plugin
+  // bridge-data), then the canonical default location. Never strand a record.
+  const bbBase = process.env.BB_DATA_DIR?.trim() || path2.join(os.homedir(), ".bb");
+  paths.push(path2.join(bbBase, "plugins", primeAgentPluginId ?? "prime-agent-acp", "bridge-data", "pending-attach.json"));
   return [...new Set(paths)];
 }
 
@@ -9669,7 +9711,10 @@ function primeAgentAttachEligible(record, args) {
   if (record.mode === "load" && unkeyed) return false;
   if (!unkeyed && record.threadId !== args.threadId) return false;
   if (typeof record.createdAt !== "number") return false;
-  const ttl = unkeyed ? PRIME_AGENT_ATTACH_UNKEYED_TTL_MS : typeof record.ttlMs === "number" ? record.ttlMs : PRIME_AGENT_ATTACH_DEFAULT_TTL_MS;
+  // The writer always stamps ttlMs (keyed or unkeyed); trust the record and
+  // keep the constant only as a fallback for malformed records so the TTL
+  // contract cannot drift between the CLI writer and this consumer.
+  const ttl = typeof record.ttlMs === "number" ? record.ttlMs : PRIME_AGENT_ATTACH_DEFAULT_TTL_MS;
   if (Date.now() - record.createdAt > ttl) return false;
   const recordCwd = typeof record.cwd === "string" && record.cwd !== "" ? record.cwd : void 0;
   // session/fork and session/load enforce the session workspace on the agent
@@ -10932,6 +10977,7 @@ var experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
   start: (context) => {
     primeAgentBridgeDataDir = primeAgentIsRecord(context) && typeof context.dataDir === "string" && context.dataDir !== "" ? context.dataDir : void 0;
+    primeAgentPluginId = primeAgentIsRecord(context) && typeof context.pluginId === "string" && context.pluginId !== "" ? context.pluginId : void 0;
   },
   onClose: () => {
     void stopAllSessions().finally(() => {

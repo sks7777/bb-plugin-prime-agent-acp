@@ -101,9 +101,13 @@ Semantics and limits:
   worktree needs the foreign-cwd fork opt-in (`allowForeignCwd` in
   prime-agent's `session/fork`, sent by the bridge) — it must be present in
   the deployed prime-agent build.
-- Inside prime-agent, run `/bb-attach` (extension installed to
+- Inside prime-agent, run `/bb-attach` (installed to
   `~/.prime/agent/extensions/bb-attach.ts`) — it wraps this CLI with the
   current session file.
+- `bb prime-agent install --yes` also installs that extension file when it is
+  missing (an already-present file is never overwritten); marketplace
+  installs ship only `dist/`, so copy `prime-agent-extension/bb-attach.ts`
+  manually there.
 - The pending attach lives in `<bb-data>/plugins/prime-agent-acp/bridge-data/
   pending-attach.json` for a limited time (10 min keyed, 90 s unkeyed) and is
   consumed by the first matching thread start/resume.
