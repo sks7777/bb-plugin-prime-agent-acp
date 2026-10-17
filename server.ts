@@ -669,6 +669,143 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  // Prime Agent (Rust): same ACP surface, dialect, and capabilities as the TS
+  // build, but the launch spec points at the Rust binary shim. Registered as a
+  // shipped provider (not a customAgent) so fork:"tip" is declared —
+  // provider-acp / provider-acp-next hardcode fork:"none" for custom agents.
+  bb.providers.register({
+    id: "acp-prime-agent-rust",
+    displayName: "Prime Agent (Rust)",
+    family: "acp",
+    icon: "./icons/prime-agent.svg",
+    strings: {
+      signInHint:
+        "Ensure Prime Agent (Rust) is installed and authenticated (`prime-agent /login`).",
+      expiredHint:
+        "Prime Agent (Rust) session expired or needs re-authentication. Check your API keys with `prime-agent`.",
+      installUrl: "https://app.primeintellect.ai/prime-agent/install.sh",
+      iconTint: { light: "#9333EA", dark: "#C084FC" },
+      planModeCopy: "Prime Agent will plan read-only: edit is disabled and dangerous commands are blocked.",
+    },
+    experimental_visibility: "installed",
+    models: { scope: "host" },
+    experimental_nativeCommandRoots: {
+      user: [".prime/agent/prompts"],
+      project: [],
+    },
+    experimental_resolvesNativeRoots: true,
+    maintenance: { health: true, usage: false, installation: false },
+    capabilities: {
+      supportsServiceTier: false,
+      supportsNativeUserQuestion: false,
+      supportsManualCompaction: true,
+      supportsThreadArchive: true,
+      supportsThreadRename: true,
+      fork: "tip",
+      permissionModes: ["accept-edits", "full"],
+      reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
+    },
+    composerActions: ["plan"],
+    extensionKinds: {
+      goal: {
+        state: z
+          .object({
+            objective: z.string(),
+            status: z.enum(["active", "paused", "budgetLimited", "complete"]),
+            tokenBudget: z.number().nullable(),
+            tokensUsed: z.number(),
+            timeUsedSeconds: z.number(),
+          })
+          .nullable(),
+        item: z.object({
+          transition: z.enum([
+            "started",
+            "resumed",
+            "completed",
+            "paused",
+            "budget_limited",
+            "error",
+          ]),
+          objective: z.string(),
+          status: z.string(),
+          tokenBudget: z.number().nullable(),
+          tokensUsed: z.number(),
+          timeUsedSeconds: z.number(),
+        }),
+      },
+      mode: {
+        state: z
+          .object({
+            mode: z.enum(["plan", "code", "debug"]).nullable(),
+            executing: z.boolean().nullable(),
+            completedSteps: z.number().int().nullable(),
+            totalSteps: z.number().int().nullable(),
+          })
+          .nullable(),
+        item: z.object({
+          transition: z.enum(["entered", "exited", "progress"]),
+          mode: z.string().optional(),
+          detail: z.string().optional(),
+        }),
+      },
+      refinement: {
+        item: z.object({
+          status: z.enum(["complete", "failed"]),
+          summary: z.string().optional(),
+          changes: z.array(z.string()).optional(),
+          error: z.string().optional(),
+        }),
+      },
+      "agent-message": {
+        item: z.object({
+          target: z.string().optional(),
+          deliveryStatus: z.string().optional(),
+          toolCallId: z.string().optional(),
+        }),
+      },
+      "auto-retry": {
+        item: z.object({
+          phase: z.enum(["waiting", "recovered", "exhausted"]),
+          attempt: z.number().optional(),
+          maxAttempts: z.number().optional(),
+          delayMs: z.number().optional(),
+          reason: z.string().optional(),
+          backupModel: z.string().optional(),
+          restoredModel: z.string().optional(),
+          errorMessage: z.string().optional(),
+        }),
+      },
+      history: {
+        item: z.object({
+          role: z.enum(["user", "assistant", "system"]),
+          text: z.string(),
+        }),
+      },
+    },
+    experimental_bridgeOptions: {
+      acpDialect: "prime-agent",
+      acpLaunchSpec: {
+        displayName: "Prime Agent (Rust)",
+        command: "/Users/k.sidenko/bin/prime-agent-rust-bb",
+        args: ["--mode", "acp"],
+        env: {
+          PRIME_AGENT_CODING_AGENT_DIR: "/Users/k.sidenko/.prime/agent",
+        },
+        modelCli: {
+          listArgs: ["model", "list"],
+          selectFlag: "--model",
+          primaryModels: [],
+        },
+        reasoningCli: {
+          flag: "--thinking",
+          supportedLevels: ["none", "low", "medium", "high", "xhigh", "max"],
+          levelValues: { none: "off" },
+          defaultLevel: "high",
+        },
+      },
+    },
+  });
+
   bb.cli.register({
     name: "prime-agent",
     summary: "Inspect and manage the Prime Agent ACP provider",
