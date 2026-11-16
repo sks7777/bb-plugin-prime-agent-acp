@@ -792,7 +792,7 @@ export default async function plugin(bb: BbPluginApi) {
           PRIME_AGENT_CODING_AGENT_DIR: "/Users/k.sidenko/.prime/agent",
         },
         modelCli: {
-          listArgs: ["model", "list"],
+          listArgs: ["model", "list", "--acp"],
           selectFlag: "--model",
           primaryModels: [],
         },
