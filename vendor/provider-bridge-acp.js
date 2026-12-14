@@ -9540,6 +9540,52 @@ function primeAgentVersionUnsupported(version) {
   return false;
 }
 
+async function primeAgentLookupRegistryResume(cwd) {
+  // PRIME-27: bb sends thread/start (not thread/resume) after an idle
+  // reap. Without this lookup the bridge goes straight to session/new,
+  // losing the session history. Scan the cross-process ACP registry for
+  // the most recent entry whose cwd matches and return the ACP id so
+  // session/load restores it.
+  try {
+    const os = await import("node:os");
+    const path2 = await import("node:path");
+    const fs2 = await import("node:fs/promises");
+    const registryPath = path2.join(
+      os.homedir(),
+      ".prime",
+      "agent",
+      "sessions",
+      "acp-session-registry.json",
+    );
+    const raw = await fs2.readFile(registryPath, "utf8");
+    const registry = JSON.parse(raw);
+    let best = null;
+    let bestTime = 0;
+    for (const [acpId, entry] of Object.entries(registry)) {
+      if (
+        typeof entry?.cwd === "string" &&
+        entry.cwd === cwd &&
+        typeof entry.createdAt === "number" &&
+        entry.createdAt > bestTime
+      ) {
+        best = acpId;
+        bestTime = entry.createdAt;
+      }
+    }
+    if (best !== null) {
+      process.stderr.write(
+        `acp bridge: registry resume found ACP session ${best} for cwd ${cwd}\n`,
+      );
+      return best;
+    }
+  } catch (error) {
+    process.stderr.write(
+      `acp bridge: registry resume lookup failed: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+  return void 0;
+}
+
 function primeAgentCanReuseConstruction(previous, next) {
   if (!primeAgentIsRecord(previous) || !primeAgentIsRecord(next)) {
     return false;
@@ -10168,6 +10214,7 @@ async function startAgentSession(request) {
         loadedModels = configState?.models;
         sessionId = request.resumeProviderThreadId;
       } catch (primeAgentLoadError) {
+        process.stderr.write(`acp bridge: session/load FAILED for sessionId=${request.resumeProviderThreadId}: ${primeAgentDescribeAttachError(primeAgentLoadError)}\n`);
         if (request.primeAgentAttach !== void 0 && request.primeAgentAttach.mode === "load") {
           // Load-mode attach must not degrade silently: the record is already
           // consumed and the thread must not continue as an empty session
@@ -10803,8 +10850,20 @@ async function handleRequest2(request) {
         cwd: params.cwd,
         sessionParams
       });
+      // PRIME-27: bb sends thread/start (not thread/resume) after an idle
+      // reap, so the bridge never tries session/load. Check the ACP
+      // session registry for a recent session matching this thread's CWD
+      // and treat it as a resume so session/load restores the history.
+      const registryResumeId =
+        primeAgentAttachRequest === void 0 && request.method === "thread/start"
+          ? await primeAgentLookupRegistryResume(params.cwd)
+          : void 0;
       const session = await startAgentSession(
-        primeAgentAttachRequest ?? (request.method === "thread/resume" ? {
+        primeAgentAttachRequest ?? (registryResumeId !== void 0 ? {
+          kind: "resume",
+          params: sessionParams,
+          resumeProviderThreadId: registryResumeId
+        } : void 0) ?? (request.method === "thread/resume" ? {
           kind: "resume",
           params: sessionParams,
           resumeProviderThreadId: request.params.providerThreadId

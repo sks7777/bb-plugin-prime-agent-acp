@@ -31,7 +31,7 @@ import { resolvePrimeAgentDir } from "./lib/agent-dir.js";
 
 export { experimental_providerBridge };
 
-const PROVIDER_ID = "acp-prime-agent";
+const PROVIDER_IDS = new Set(["acp-prime-agent", "acp-prime-agent-rust"]);
 
 /** Directories under the extensions root that never hold extension sources. */
 const SKIPPED_EXTENSION_DIRS = new Set(["node_modules", "dist", "vendor", "__tests__"]);
@@ -128,7 +128,11 @@ export default experimental_defineHostEntry({
   contract: experimental_nativeRootsHostContract,
   handlers: {
     resolveNativeRoots: async (input, context) => {
-      if (input.providerId !== PROVIDER_ID) return { skills: [], commands: [] };
+      console.warn(`[prime-agent-acp] resolveNativeRoots called, providerId=${input.providerId}, dataDir=${context.experimental_paths?.dataDir}`);
+      if (!PROVIDER_IDS.has(input.providerId)) {
+        console.warn(`[prime-agent-acp] providerId mismatch (expected one of ${[...PROVIDER_IDS].join(", ")}), got ${input.providerId}, skipping`);
+        return { skills: [], commands: [] };
+      }
       const agentDir = resolvePrimeAgentDir();
       const promptsDir = path.join(agentDir, "prompts");
 
@@ -141,10 +145,26 @@ export default experimental_defineHostEntry({
       );
 
       const extensionCommands = await readExtensionCommands(path.join(agentDir, "extensions"));
+      // Builtin session slash commands that prime-agent handles internally
+      // (not from prompts/ or extensions/): /plan, /code, /ask, /debug,
+      // /exit, /todos, /compact, /refine, /goal. Without these stubs the
+      // composer's / menu never lists them (PRIMER-4 regression).
+      const builtinCommands: { name: string; description: string }[] = [
+        { name: "plan", description: "Enter plan mode (read-only exploration). Trailing args run as a prompt." },
+        { name: "code", description: "Enter code mode (full implementation). Trailing args run as a prompt." },
+        { name: "ask", description: "Enter ask mode (read-only Q&A). Trailing args run as a prompt." },
+        { name: "debug", description: "Enter debug mode (systematic diagnosis). Trailing args run as a prompt." },
+        { name: "exit", description: "Exit plan/code/debug mode and restore default tools." },
+        { name: "todos", description: "Show current plan todo list." },
+        { name: "compact", description: "Compact the session context; optional instructions focus the summary." },
+        { name: "refine", description: "Refine continual harness prompt notes, skills, subagents, and memory." },
+        { name: "goal", description: "Set or view a persistent goal; supports pause, resume, and clear." },
+      ];
+      const allExtensionCommands = [...extensionCommands, ...builtinCommands];
       const generatedDir = path.join(context.experimental_paths.dataDir, "extension-commands");
       await mkdir(generatedDir, { recursive: true });
-      const live = new Set(extensionCommands.map((command) => `${command.name}.md`));
-      for (const command of extensionCommands) {
+      const live = new Set(allExtensionCommands.map((command) => `${command.name}.md`));
+      for (const command of allExtensionCommands) {
         const filePath = path.join(generatedDir, `${command.name}.md`);
         try {
           await writeCommandStub(filePath, command);
