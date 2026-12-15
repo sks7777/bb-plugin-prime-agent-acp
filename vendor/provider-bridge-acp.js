@@ -9541,6 +9541,11 @@ function primeAgentVersionUnsupported(version) {
 }
 
 async function primeAgentLookupRegistryResume(cwd) {
+  const fs3 = await import("node:fs");
+  const diagAppend = (msg) => {
+    try { fs3.appendFileSync("/tmp/acp-bridge-diag.log", msg + "\n"); } catch {}
+  };
+  diagAppend(`acp bridge: registry resume called for cwd=${cwd}`);
   // PRIME-27: bb sends thread/start (not thread/resume) after an idle
   // reap. Without this lookup the bridge goes straight to session/new,
   // losing the session history. Scan the cross-process ACP registry for
@@ -10215,6 +10220,11 @@ async function startAgentSession(request) {
         sessionId = request.resumeProviderThreadId;
       } catch (primeAgentLoadError) {
         process.stderr.write(`acp bridge: session/load FAILED for sessionId=${request.resumeProviderThreadId}: ${primeAgentDescribeAttachError(primeAgentLoadError)}\n`);
+        try {
+          const fs5 = await import("node:fs");
+          fs5.appendFileSync("/tmp/acp-bridge-diag.log",
+            `acp bridge: session/load FAILED: ${primeAgentDescribeAttachError(primeAgentLoadError)}\n`);
+        } catch {}
         if (request.primeAgentAttach !== void 0 && request.primeAgentAttach.mode === "load") {
           // Load-mode attach must not degrade silently: the record is already
           // consumed and the thread must not continue as an empty session
@@ -10858,6 +10868,11 @@ async function handleRequest2(request) {
         primeAgentAttachRequest === void 0 && request.method === "thread/start"
           ? await primeAgentLookupRegistryResume(params.cwd)
           : void 0;
+      try {
+        const fs4 = await import("node:fs");
+        fs4.appendFileSync("/tmp/acp-bridge-diag.log",
+          `acp bridge: thread/start for thr=${params.threadId}, registryResumeId=${registryResumeId ?? "null"}, method=${request.method}, attach=${primeAgentAttachRequest ? "yes" : "no"}\n`);
+      } catch {}
       const session = await startAgentSession(
         primeAgentAttachRequest ?? (registryResumeId !== void 0 ? {
           kind: "resume",
