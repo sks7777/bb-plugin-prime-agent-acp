@@ -296,6 +296,41 @@ setInterval(() => {
 
 """
 
+RESUME_LOG_HELPERS = r"""
+// PRIME-27: correlated resume diagnostics. IDs, phases and bounded error
+// details are logged; request params and prompt content are excluded, and
+// instruction text is redacted from provider errors before truncation.
+function primeAgentResumeLog(request, phase, details = {}) {
+  if (request.kind !== "resume") return;
+  process.stderr.write(`acp bridge: ${JSON.stringify({
+    event: "acp.resume",
+    requestId: request.requestId ?? null,
+    bbThreadId: request.params.threadId,
+    phase,
+    ...details
+  })}\n`);
+}
+
+function primeAgentResumeErrorDetails(request, error) {
+  const errorName = primeAgentIsRecord(error) && typeof error.name === "string" ? error.name : "Error";
+  let errorMessage = primeAgentIsRecord(error) && typeof error.message === "string" ? error.message : String(error);
+  const promptContentValues = [request.params.instructions, request.params.options?.instructions];
+  for (const promptContent of promptContentValues) {
+    if (typeof promptContent === "string" && promptContent !== "") {
+      errorMessage = errorMessage.split(promptContent).join("[redacted]");
+    }
+  }
+  return {
+    errorName: errorName.slice(0, 100),
+    errorMessage: errorMessage.slice(0, 500),
+    errorCode: primeAgentIsRecord(error) && typeof error.code === "number" ? error.code : null
+  };
+}
+
+"""
+
+KEEP_ALIVE_HELPERS += RESUME_LOG_HELPERS
+
 ATTACH_HELPERS = r"""
 // ============================================================================
 // PRIME_AGENT_ATTACH (injected by scripts/apply-dialect.py; PRIME-25)
@@ -746,6 +781,9 @@ ATTACH_TAIL_REPLACED = """    deferredEmits.length = 0;
         );
       }
     }
+    primeAgentResumeLog(request, "identity_preserved", {
+      providerThreadId: session.providerThreadId ?? sessionId
+    });
     return session;"""
 
 THREAD_START_SESSION_ANCHOR = """      const session = await startAgentSession(
@@ -770,13 +808,92 @@ THREAD_START_SESSION_REPLACED = """      const primeAgentAttachRequest = await p
         primeAgentAttachRequest ?? (request.method === "thread/resume" ? {
           kind: "resume",
           params: sessionParams,
-          resumeProviderThreadId: request.params.providerThreadId
+          resumeProviderThreadId: request.params.providerThreadId,
+          requestId: request.id
         } : request.method === "thread/fork" ? {
           kind: "fork",
           params: sessionParams,
           sourceProviderThreadId: request.params.sourceProviderThreadId
         } : { kind: "start", params: sessionParams })
       );"""
+
+RESUME_LOAD_START_ANCHOR = """    } else if (request.kind === "resume" && supportsLoadSession) {"""
+RESUME_LOAD_START_REPLACED = """    } else if (request.kind === "resume" && supportsLoadSession) {
+      primeAgentResumeLog(request, "load_started", {
+        providerThreadId: request.resumeProviderThreadId
+      });"""
+
+RESUME_LOAD_SUCCESS_ANCHOR = """        sessionId = request.resumeProviderThreadId;"""
+RESUME_LOAD_SUCCESS_REPLACED = """        sessionId = request.resumeProviderThreadId;
+        primeAgentResumeLog(request, "load_succeeded", { providerThreadId: sessionId });"""
+
+RESUME_MODEL_SELECT_ANCHOR = """      await selectAcpNativeModel({
+        connection,
+        sessionId,
+        configOptions: loadedConfigOptions,
+        models: loadedModels,
+        modelSelection: params.modelSelection,
+        nativeReasoning: params.nativeReasoning
+      });"""
+RESUME_MODEL_SELECT_REPLACED = """      primeAgentResumeLog(request, "model_select_started", {
+        providerThreadId: sessionId,
+        modelId: params.options?.model ?? null,
+        loadedModelId: loadedModels?.currentModelId ?? null
+      });
+      try {
+        await selectAcpNativeModel({
+          connection,
+          sessionId,
+          configOptions: loadedConfigOptions,
+          models: loadedModels,
+          modelSelection: params.modelSelection,
+          nativeReasoning: params.nativeReasoning
+        });
+        primeAgentResumeLog(request, "model_select_succeeded", {
+          providerThreadId: sessionId,
+          modelId: params.options?.model ?? null
+        });
+      } catch (error) {
+        if (request.kind !== "resume") throw error;
+        primeAgentResumeLog(request, "model_select_failed", {
+          providerThreadId: sessionId,
+          modelId: params.options?.model ?? null,
+          loadedModelId: loadedModels?.currentModelId ?? null,
+          ...primeAgentResumeErrorDetails(request, error)
+        });
+        emitStartNotification(ACP_WARNING_METHOD, {
+          threadId: bbThreadId,
+          summary: `ACP model selection failed after resume; keeping loaded session ${sessionId} on model ${loadedModels?.currentModelId ?? "reported by the agent"}.`
+        });
+      }"""
+
+RESUME_SESSION_NEW_ANCHOR = """    if (sessionId === void 0) {
+      session.loading = false;
+      session.loadingSessionId = void 0;
+      session.pendingLoadUsageUpdate = void 0;
+      const newSession = await connection.request({"""
+RESUME_SESSION_NEW_REPLACED = """    if (sessionId === void 0) {
+      session.loading = false;
+      session.loadingSessionId = void 0;
+      session.pendingLoadUsageUpdate = void 0;
+      if (request.kind === "resume") {
+        primeAgentResumeLog(request, "load_failed", {
+          providerThreadId: request.resumeProviderThreadId,
+          errorCode: null
+        });
+        throw new Error("ACP agent does not support session/load; refusing to create a new provider session during resume");
+      }
+      const newSession = await connection.request({"""
+
+RESUME_OUTER_CATCH_ANCHOR = """  } catch (error) {
+    session.stopping = true;"""
+RESUME_OUTER_CATCH_REPLACED = """  } catch (error) {
+    primeAgentResumeLog(request, "resume_failed", {
+      providerThreadId: request.kind === "resume" ? request.resumeProviderThreadId : null,
+      ...primeAgentResumeErrorDetails(request, error)
+    });
+    session.stopping = true;"""
+
 
 BRIDGE_DEF_ANCHOR = """var experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
@@ -808,6 +925,10 @@ LOAD_FAILURE_CATCH_ANCHOR = """      } catch {
       }"""
 
 LOAD_FAILURE_CATCH_REPLACED = """      } catch (primeAgentLoadError) {
+        primeAgentResumeLog(request, "load_failed", {
+          providerThreadId: request.kind === "resume" ? request.resumeProviderThreadId : null,
+          ...primeAgentResumeErrorDetails(request, primeAgentLoadError)
+        });
         if (request.primeAgentAttach !== void 0 && request.primeAgentAttach.mode === "load") {
           // Load-mode attach must not degrade silently: the record is already
           // consumed and the thread must not continue as an empty session
@@ -816,12 +937,14 @@ LOAD_FAILURE_CATCH_REPLACED = """      } catch (primeAgentLoadError) {
             threadId: bbThreadId,
             message: `prime-agent attach (load) failed: ${primeAgentDescribeAttachError(primeAgentLoadError)}; the pending record was consumed - re-run bb prime-agent attach.`
           });
-          throw primeAgentLoadError;
         }
         sessionId = void 0;
         session.loading = false;
         session.loadingSessionId = void 0;
         session.pendingLoadUsageUpdate = void 0;
+        // PRIME-25/PRIME-27: neither attach nor ordinary resume may turn a
+        // failed load into session/new and a different provider identity.
+        throw primeAgentLoadError;
       }"""
 
 ATTACH_FORK_PARAMS_REPLACED = """      const forkedSession = await connection.request({
@@ -1093,6 +1216,31 @@ def build_patched_source(dialect_source: str, sdk_source: str) -> str:
             "thread/start session request",
             THREAD_START_SESSION_ANCHOR,
             THREAD_START_SESSION_REPLACED,
+        ),
+        (
+            "resume load phase start",
+            RESUME_LOAD_START_ANCHOR,
+            RESUME_LOAD_START_REPLACED,
+        ),
+        (
+            "resume load phase success",
+            RESUME_LOAD_SUCCESS_ANCHOR,
+            RESUME_LOAD_SUCCESS_REPLACED,
+        ),
+        (
+            "resume model selection recovery",
+            RESUME_MODEL_SELECT_ANCHOR,
+            RESUME_MODEL_SELECT_REPLACED,
+        ),
+        (
+            "resume session/new identity guard",
+            RESUME_SESSION_NEW_ANCHOR,
+            RESUME_SESSION_NEW_REPLACED,
+        ),
+        (
+            "resume failure phase log",
+            RESUME_OUTER_CATCH_ANCHOR,
+            RESUME_OUTER_CATCH_REPLACED,
         ),
         (
             "bridge definition start hook",
