@@ -297,9 +297,11 @@ setInterval(() => {
 """
 
 RESUME_LOG_HELPERS = r"""
-// PRIME-27: correlated resume diagnostics. IDs, phases and bounded error
-// details are logged; request params and prompt content are excluded, and
-// instruction text is redacted from provider errors before truncation.
+// PRIME-27: correlated resume diagnostics. IDs, phases, and error class
+// (name + code) are logged; request params, prompt content, and provider
+// error messages are excluded. AgentError formatting embeds params
+// (including MCP env secrets) in JSON-escaped form that substring
+// redaction cannot match.
 function primeAgentResumeLog(request, phase, details = {}) {
   if (request.kind !== "resume") return;
   process.stderr.write(`acp bridge: ${JSON.stringify({
@@ -311,18 +313,13 @@ function primeAgentResumeLog(request, phase, details = {}) {
   })}\n`);
 }
 
-function primeAgentResumeErrorDetails(request, error) {
+function primeAgentResumeErrorDetails(error) {
+  // Provider error messages are NOT logged: AgentError formatting appends
+  // JSON.stringify(error.data), so prompts and MCP env secrets appear in
+  // JSON-escaped form that substring redaction cannot match.
   const errorName = primeAgentIsRecord(error) && typeof error.name === "string" ? error.name : "Error";
-  let errorMessage = primeAgentIsRecord(error) && typeof error.message === "string" ? error.message : String(error);
-  const promptContentValues = [request.params.instructions, request.params.options?.instructions];
-  for (const promptContent of promptContentValues) {
-    if (typeof promptContent === "string" && promptContent !== "") {
-      errorMessage = errorMessage.split(promptContent).join("[redacted]");
-    }
-  }
   return {
     errorName: errorName.slice(0, 100),
-    errorMessage: errorMessage.slice(0, 500),
     errorCode: primeAgentIsRecord(error) && typeof error.code === "number" ? error.code : null
   };
 }
@@ -859,7 +856,7 @@ RESUME_MODEL_SELECT_REPLACED = """      primeAgentResumeLog(request, "model_sele
           providerThreadId: sessionId,
           modelId: params.options?.model ?? null,
           loadedModelId: loadedModels?.currentModelId ?? null,
-          ...primeAgentResumeErrorDetails(request, error)
+          ...primeAgentResumeErrorDetails(error)
         });
         emitStartNotification(ACP_WARNING_METHOD, {
           threadId: bbThreadId,
@@ -885,12 +882,25 @@ RESUME_SESSION_NEW_REPLACED = """    if (sessionId === void 0) {
       }
       const newSession = await connection.request({"""
 
+# PRIME-27: the session/new resume guard above throws for every resume that
+# reaches sessionId === void 0, so the upstream "could not restore" warning
+# after a successful session/new is unreachable. Drop it from the vendored
+# source so the guard and the warning cannot drift apart.
+RESUME_SESSION_NEW_WARNING_ANCHOR = """      if (request.kind === "resume") {
+        emitStartNotification(ACP_WARNING_METHOD, {
+          threadId: bbThreadId,
+          summary: `${agentLabel} could not restore the previous session; continuing in a fresh session without in-agent history.`
+        });
+      }
+"""
+RESUME_SESSION_NEW_WARNING_REPLACED = ""
+
 RESUME_OUTER_CATCH_ANCHOR = """  } catch (error) {
     session.stopping = true;"""
 RESUME_OUTER_CATCH_REPLACED = """  } catch (error) {
     primeAgentResumeLog(request, "resume_failed", {
       providerThreadId: request.kind === "resume" ? request.resumeProviderThreadId : null,
-      ...primeAgentResumeErrorDetails(request, error)
+      ...primeAgentResumeErrorDetails(error)
     });
     session.stopping = true;"""
 
@@ -927,7 +937,7 @@ LOAD_FAILURE_CATCH_ANCHOR = """      } catch {
 LOAD_FAILURE_CATCH_REPLACED = """      } catch (primeAgentLoadError) {
         primeAgentResumeLog(request, "load_failed", {
           providerThreadId: request.kind === "resume" ? request.resumeProviderThreadId : null,
-          ...primeAgentResumeErrorDetails(request, primeAgentLoadError)
+          ...primeAgentResumeErrorDetails(primeAgentLoadError)
         });
         if (request.primeAgentAttach !== void 0 && request.primeAgentAttach.mode === "load") {
           // Load-mode attach must not degrade silently: the record is already
@@ -1236,6 +1246,11 @@ def build_patched_source(dialect_source: str, sdk_source: str) -> str:
             "resume session/new identity guard",
             RESUME_SESSION_NEW_ANCHOR,
             RESUME_SESSION_NEW_REPLACED,
+        ),
+        (
+            "resume session/new dead warning",
+            RESUME_SESSION_NEW_WARNING_ANCHOR,
+            RESUME_SESSION_NEW_WARNING_REPLACED,
         ),
         (
             "resume failure phase log",

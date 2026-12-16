@@ -59,7 +59,11 @@ process.stdin.on("data", (chunk) => {
       }
       case "session/load":
         if (scenario === "load-error") {
-          send({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message: "saved session not found; PROMPT_CONTENT_MUST_NOT_APPEAR_IN_LOGS" } });
+          // The provider error embeds the prompt twice: raw and JSON-escaped
+          // inside serialized params (AgentError formatting appends
+          // JSON.stringify(error.data)); neither may reach the bridge logs.
+          const prompt = "PROMPT_CONTENT_MUST_NOT_APPEAR_IN_LOGS";
+          send({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message: `saved session not found; ${prompt}; data={"instructions":"${prompt}"}` } });
         } else {
           result(request.id, { sessionId: request.params.sessionId, models: models() });
         }

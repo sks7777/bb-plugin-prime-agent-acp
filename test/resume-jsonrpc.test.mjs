@@ -71,7 +71,10 @@ test("ordinary resume load failure returns JSON-RPC error and never creates a se
   const { messages, trace, stderr } = await runScenario(t, "load-error");
   const resume = response(messages, 1);
   assert.match(stderr, /"errorName":"AcpAgentResponseError"/);
-  assert.match(stderr, /saved session not found; \[redacted\]/);
+  assert.match(stderr, /"errorCode":-32000/);
+  // Provider error messages are not logged: they embed prompts and MCP
+  // secrets in JSON-escaped form that substring redaction cannot match.
+  assert.doesNotMatch(stderr, /saved session not found/);
   assert.doesNotMatch(stderr, /PROMPT_CONTENT_MUST_NOT_APPEAR_IN_LOGS/);
   assert.ok(resume.error, `expected resume error, got ${JSON.stringify(resume)}`);
   assert.equal(resume.result, undefined);
