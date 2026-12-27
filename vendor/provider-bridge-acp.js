@@ -2,7 +2,7 @@
 // VENDORED FILE -- DO NOT EDIT BY HAND.
 // Source: @get-bb/plugin-sdk@0.4.84 dist/provider-bridge-acp.js
 //         + prime-agent ACP dialect injected by scripts/apply-dialect.py
-// Generated: 2026-12-15
+// Generated: 2026-12-17
 // Re-generate after an SDK bump: see the header in scripts/apply-dialect.py
 // ============================================================================
 
@@ -9898,7 +9898,23 @@ async function primeAgentEmitHistoryReplay(session, record) {
     });
     return;
   }
-  const chain = await primeAgentReadSessionChain(sessionFile);
+  // Retry: the child session may not have written message entries yet
+  // (the worker just started, the model hasn't responded). Poll for up
+  // to 30 s so the replay renders the child's messages instead of an
+  // empty turn. The file exists (checked above), but it may contain
+  // only session metadata before the first message entry. The retry
+  // runs in the bridge (bb's server), not in the daemon, so it does
+  // not block the parent's rlm.spawn call.
+  let chain = [];
+  const replayDeadline = Date.now() + 30000;
+  while (Date.now() < replayDeadline) {
+    chain = await primeAgentReadSessionChain(sessionFile);
+    const hasMessages = chain.some(
+      (e) => e.type === "message" && primeAgentIsRecord(e.message)
+    );
+    if (hasMessages) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
   const toolResultsById = new Map();
   for (const entry of chain) {
     if (entry.type !== "message" || !primeAgentIsRecord(entry.message)) continue;
@@ -9991,6 +10007,337 @@ async function primeAgentEmitHistoryReplay(session, record) {
   for (let i = 0; i < deltas.length; i += 100) {
     sendThreadDeltas(bbThreadId, deltas.slice(i, i + 100));
   }
+}
+
+// ============================================================================
+// PRIME_AGENT_MODEL_SWITCH (injected by scripts/apply-dialect.py)
+// Applies a turn's model / reasoning / service-tier selection to the live
+// ACP session before `session/prompt`. A changed selection first goes
+// through the agent's live config options (`session/set_config_option`),
+// keeping the provider session and its context; when the agent has no
+// matching option (or the update fails) the bridge rebuilds the session by
+// resuming the previous provider session with the new launch arguments.
+// ============================================================================
+
+function primeAgentNormalizeServiceTier(tier) {
+  return tier === "fast" ? "fast" : "default";
+}
+
+function primeAgentTurnSelection(options) {
+  const model = options?.model;
+  return {
+    model: model === undefined || model === "" || model === ACP_DEFAULT_MODEL_ID ? void 0 : model,
+    reasoningLevel: options?.reasoningLevel,
+    serviceTier: primeAgentNormalizeServiceTier(options?.serviceTier)
+  };
+}
+
+function primeAgentSelectionFromConstruction(params) {
+  const selection = params.modelSelection;
+  const model = selection === void 0
+    ? void 0
+    : "selectFlag" in selection
+      ? selection.model
+      : selection.modelId;
+  const reasoningLevel = params.launchReasoningLevel ?? selection?.reasoningLevel;
+  const normalizedModel = model === "" || model === ACP_DEFAULT_MODEL_ID ? void 0 : model;
+  return {
+    model: normalizedModel,
+    reasoningLevel,
+    serviceTier: primeAgentNormalizeServiceTier(selection?.serviceTier)
+  };
+}
+
+function primeAgentSameSelection(previous, next) {
+  if (previous === void 0) {
+    return false;
+  }
+  return previous.model === next.model &&
+    previous.reasoningLevel === next.reasoningLevel &&
+    previous.serviceTier === next.serviceTier;
+}
+
+function primeAgentModelPairValue(provider, modelId) {
+  return JSON.stringify([provider, modelId]);
+}
+
+// Resolve the composer's model string (`provider/model-id`, or the agent's
+// own id) to one of the live `model` config option values.
+function primeAgentResolveModelConfigValue(modelOption, requested, session) {
+  if (requested === void 0) {
+    return void 0;
+  }
+  const values = (modelOption.options ?? []).map((option) => option.value);
+  if (values.includes(requested)) {
+    return requested;
+  }
+  const slash = requested.indexOf("/");
+  if (slash > 0) {
+    const provider = requested.slice(0, slash);
+    const modelId = requested.slice(slash + 1);
+    const pair = primeAgentModelPairValue(provider, modelId);
+    if (values.includes(pair)) {
+      return pair;
+    }
+  }
+  for (const model of session.primeAgentModels?.availableModels ?? []) {
+    if (model.modelId !== requested) {
+      continue;
+    }
+    if (values.includes(model.modelId)) {
+      return model.modelId;
+    }
+    if (slash > 0) {
+      const pair = primeAgentModelPairValue(requested.slice(0, slash), model.modelId);
+      if (values.includes(pair)) {
+        return pair;
+      }
+    }
+  }
+  for (const value of values) {
+    let parsed;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      continue;
+    }
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      if (parsed[1] === requested || `${parsed[0]}/${parsed[1]}` === requested) {
+        return value;
+      }
+    }
+  }
+  return void 0;
+}
+
+function primeAgentResolveThoughtLevelValue(thoughtOption, reasoningLevel, params) {
+  if (reasoningLevel === void 0) {
+    return void 0;
+  }
+  const values = (thoughtOption.options ?? []).map((option) => option.value);
+  const hint = decodeLaunchSpec(params.options?.providerOptions)?.reasoningCli;
+  if (hint !== void 0) {
+    const hinted = resolveHintReasoningValue({ hint, reasoningLevel });
+    if (hinted !== void 0 && values.includes(hinted)) {
+      return hinted;
+    }
+  }
+  const candidate = acpNativeReasoningLevelToValue(reasoningLevel, thoughtOption);
+  return candidate !== void 0 && values.includes(candidate) ? candidate : void 0;
+}
+
+async function primeAgentSetConfigOption(session, configId, value) {
+  const state = await session.connection.request({
+    method: "session/set_config_option",
+    params: {
+      sessionId: session.providerThreadId,
+      configId,
+      value
+    },
+    resultSchema: z40.union([acpConfigStateResultSchema, z40.null()])
+  });
+  if (Array.isArray(state?.configOptions)) {
+    session.primeAgentConfigOptions = state.configOptions;
+  } else if (Array.isArray(session.primeAgentConfigOptions)) {
+    session.primeAgentConfigOptions = session.primeAgentConfigOptions.map(
+      (option) => option.id === configId ? { ...option, currentValue: value } : option
+    );
+  }
+  return state;
+}
+
+// Apply `nextSelection` through the live config options. Returns true when
+// every changed part of the selection was applied in place, false when the
+// caller must rebuild the session instead.
+async function primeAgentApplySelectionViaConfig(session, nextSelection, params) {
+  const initialOptions = session.primeAgentConfigOptions ?? [];
+  if (initialOptions.length === 0) {
+    return false;
+  }
+  const previous = session.primeAgentSelection;
+  const modelChanged = previous?.model !== nextSelection.model;
+  const reasoningChanged = previous?.reasoningLevel !== nextSelection.reasoningLevel;
+  const tierChanged = previous !== void 0 && previous.serviceTier !== nextSelection.serviceTier;
+  if (modelChanged) {
+    const modelOption = findAcpModelConfigOption(session.primeAgentConfigOptions);
+    if (modelOption === void 0) {
+      return false;
+    }
+    const value = primeAgentResolveModelConfigValue(modelOption, nextSelection.model, session);
+    if (value === void 0) {
+      return false;
+    }
+    try {
+      await primeAgentSetConfigOption(session, modelOption.id, value);
+    } catch {
+      return false;
+    }
+  }
+  if (reasoningChanged) {
+    const thoughtOption = findAcpThoughtLevelConfigOption(session.primeAgentConfigOptions);
+    if (thoughtOption === void 0) {
+      return false;
+    }
+    const value = primeAgentResolveThoughtLevelValue(thoughtOption, nextSelection.reasoningLevel, params);
+    if (value === void 0) {
+      return false;
+    }
+    try {
+      await primeAgentSetConfigOption(session, thoughtOption.id, value);
+    } catch {
+      return false;
+    }
+  }
+  if (tierChanged) {
+    const fastOption = (session.primeAgentConfigOptions ?? initialOptions).find(
+      (option) => option.id === "fast" && option.type === "select"
+    );
+    if (fastOption === void 0) {
+      if (nextSelection.serviceTier === "fast") {
+        return false;
+      }
+    } else {
+      const value = nextSelection.serviceTier === "fast" ? "true" : "false";
+      if ((fastOption.options ?? []).some((option) => option.value === value)) {
+        try {
+          await primeAgentSetConfigOption(session, fastOption.id, value);
+        } catch {
+          return false;
+        }
+      } else if (nextSelection.serviceTier === "fast") {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function primeAgentModelSelectionFor(construction, launchSpec, options) {
+  if (launchSpec !== null) {
+    return buildAcpModelSelectionParam(
+      launchSpec,
+      options,
+      construction.parameterizedModelPicker,
+      construction.dialectId
+    );
+  }
+  const previous = construction.modelSelection;
+  const model = options.model;
+  const hasModel = model !== void 0 && model !== "" && model !== ACP_DEFAULT_MODEL_ID;
+  if (previous === void 0) {
+    return hasModel
+      ? {
+        modelSelection: {
+          modelId: model,
+          ...options.reasoningLevel !== void 0 ? { reasoningLevel: options.reasoningLevel } : {}
+        }
+      }
+      : {};
+  }
+  if ("selectFlag" in previous) {
+    return {
+      modelSelection: {
+        ...previous,
+        ...hasModel ? { model } : {},
+        ...options.reasoningLevel !== void 0 ? { reasoningLevel: options.reasoningLevel } : {},
+        ...options.serviceTier === "fast" ? { serviceTier: "fast" } : {}
+      }
+    };
+  }
+  return {
+    modelSelection: {
+      ...previous,
+      ...hasModel ? { modelId: model } : {},
+      ...options.reasoningLevel !== void 0 ? { reasoningLevel: options.reasoningLevel } : {}
+    }
+  };
+}
+
+// The construction the session should be resumed with to pick up
+// `nextSelection` (and an optional env change).
+function primeAgentConstructionForSelection(session, params, nextSelection, envVars) {
+  const launchSpec = decodeLaunchSpec(params.options?.providerOptions);
+  const effectiveOptions = {
+    ...params.options,
+    model: nextSelection.model,
+    reasoningLevel: nextSelection.reasoningLevel,
+    serviceTier: nextSelection.serviceTier === "fast" ? "fast" : void 0
+  };
+  const selection = primeAgentModelSelectionFor(session.construction, launchSpec, effectiveOptions);
+  const construction = { ...session.construction };
+  delete construction.modelSelection;
+  if (selection.modelSelection !== void 0) {
+    construction.modelSelection = selection.modelSelection;
+  }
+  if (nextSelection.reasoningLevel !== void 0) {
+    construction.launchReasoningLevel = nextSelection.reasoningLevel;
+  }
+  if (envVars !== void 0) {
+    construction.envVars = envVars;
+  }
+  return construction;
+}
+
+function primeAgentAdoptSelection(session, nextSelection, params) {
+  session.primeAgentSelection = nextSelection;
+  const construction = primeAgentConstructionForSelection(session, params, nextSelection, void 0);
+  session.construction = construction;
+}
+
+function primeAgentMergeSelection(previous, raw) {
+  return {
+    model: raw.model !== void 0 ? raw.model : previous?.model,
+    reasoningLevel: raw.reasoningLevel !== void 0 ? raw.reasoningLevel : previous?.reasoningLevel,
+    serviceTier: raw.serviceTier
+  };
+}
+
+async function primeAgentReconcileTurnSelection(session, params) {
+  const nextSelection = primeAgentMergeSelection(
+    session.primeAgentSelection,
+    primeAgentTurnSelection(params.options)
+  );
+  const selectionChanged = !primeAgentSameSelection(session.primeAgentSelection, nextSelection);
+  const envChanged = Object.keys(params.options.envVars ?? {}).length > 0;
+  const envVars = envChanged
+    ? {
+      ...decodeLaunchSpec(params.options.providerOptions)?.env ?? {},
+      ...params.options.envVars
+    }
+    : void 0;
+  const envDiffers = envVars !== void 0 && !isDeepStrictEqual(envVars, session.construction.envVars ?? {});
+  if (!selectionChanged && !envDiffers) {
+    return session;
+  }
+  const previousProviderThreadId = session.providerThreadId;
+  if (!envDiffers && await primeAgentApplySelectionViaConfig(session, nextSelection, params)) {
+    primeAgentAdoptSelection(session, nextSelection, params);
+    return session;
+  }
+  const construction = primeAgentConstructionForSelection(
+    session,
+    params,
+    nextSelection,
+    envDiffers ? envVars : void 0
+  );
+  session = await startAgentSession(
+    session.supportsLoadSession
+      ? {
+        kind: "resume",
+        params: construction,
+        resumeProviderThreadId: previousProviderThreadId
+      }
+      : { kind: "start", params: construction }
+  );
+  sendNotification(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
+    threadId: params.threadId,
+    providerThreadId: session.providerThreadId,
+    reason: selectionChanged
+      ? "Model or reasoning selection changed; the ACP session was rebuilt to apply it."
+      : "Execution settings changed; the ACP session was rebuilt to apply them.",
+    contextLost: session.providerThreadId !== previousProviderThreadId
+  });
+  return session;
 }
 async function startAgentSession(request) {
   const params = request.params;
@@ -10239,6 +10586,8 @@ async function startAgentSession(request) {
         resultSchema: acpSessionNewResultSchema
       });
       sessionId = newSession.sessionId;
+      loadedConfigOptions = newSession.configOptions;
+      loadedModels = newSession.models;
       const primeAgentSessionNewMeta = newSession._meta;
       if (primeAgentIsRecord(primeAgentSessionNewMeta)) {
         dialect.sessionNew?.(primeAgentSessionNewMeta, { threadId: bbThreadId });
@@ -10301,6 +10650,9 @@ async function startAgentSession(request) {
     }
     session.providerThreadId = sessionId;
     bbThreadIdByProviderThreadId.set(sessionId, bbThreadId);
+    session.primeAgentConfigOptions = loadedConfigOptions;
+    session.primeAgentModels = loadedModels;
+    session.primeAgentSelection = primeAgentSelectionFromConstruction(params);
     sendNotification(BRIDGE_NOTIFICATION_METHODS.threadIdentity, {
       threadId: bbThreadId,
       providerThreadId: sessionId,
@@ -10901,26 +11253,7 @@ async function handleRequest2(request) {
         sendError(request.id, -32e3, "A turn is already active");
         return;
       }
-      if (Object.keys(params.options.envVars ?? {}).length > 0) {
-        const envVars = {
-          ...decodeLaunchSpec(params.options.providerOptions)?.env ?? {},
-          ...params.options.envVars
-        };
-        if (!isDeepStrictEqual(envVars, session.construction.envVars ?? {})) {
-          const previousProviderThreadId = session.providerThreadId;
-          session = await startAgentSession({
-            kind: "resume",
-            params: { ...session.construction, envVars },
-            resumeProviderThreadId: previousProviderThreadId
-          });
-          sendNotification(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
-            threadId: params.threadId,
-            providerThreadId: session.providerThreadId,
-            reason: "Execution settings changed; the ACP session was rebuilt to apply them.",
-            contextLost: session.providerThreadId !== previousProviderThreadId
-          });
-        }
-      }
+      session = await primeAgentReconcileTurnSelection(session, params);
       const pending = {
         clientRequestId: params.clientRequestId,
         input: params.input,

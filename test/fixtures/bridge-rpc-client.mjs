@@ -27,9 +27,9 @@ process.stdout.write = (chunk, encoding, callback) => {
 
 await bridge.start({ dataDir: cwd, pluginId: "prime-agent-acp-test" });
 
-function options() {
+function options(model = "target-model") {
   return {
-    model: "target-model",
+    model,
     instructions: "PROMPT_CONTENT_MUST_NOT_APPEAR_IN_LOGS",
     permissionMode: "accept-edits",
     permissionScope: "workspace",
@@ -59,13 +59,39 @@ async function call(method, params) {
   return response;
 }
 
-function construction(threadId) {
+function construction(threadId, model) {
   return {
     threadId,
     cwd,
-    options: options(),
+    options: options(model),
     instructionMode: "append"
   };
+}
+
+async function waitForTurnCompleted(threadId) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const completed = responses.some((message) =>
+      message.method === "thread/delta" &&
+      message.params?.threadId === threadId &&
+      message.params?.deltas?.some((delta) =>
+        delta.kind === "turn.boundary" && delta.status === "completed"
+      )
+    );
+    if (completed) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for turn completion on ${threadId}`);
+}
+
+async function startTurn(threadId, model, extraOptions = {}) {
+  return call("turn/start", {
+    threadId,
+    providerThreadId: threadId,
+    input: [{ type: "text", text: "hello" }],
+    clientRequestId: "creq_222222222d",
+    options: { ...options(model), ...extraOptions }
+  });
 }
 
 async function release(response) {
@@ -86,6 +112,25 @@ try {
     const second = await call("thread/start", construction("bb-start-two"));
     await release(first);
     await release(second);
+  } else if (scenario === "turn-model-switch" || scenario === "turn-model-pair" ||
+             scenario === "config-fail" || scenario === "turn-unchanged" ||
+             scenario === "turn-model-rebuild" || scenario === "turn-env-change" ||
+             scenario === "turn-model-rebuild-noload") {
+    const started = await call("thread/start", construction("bb-turn", "old-model"));
+    const nextModel = scenario === "turn-model-pair"
+      ? "fixture/target-model"
+      : scenario === "turn-unchanged" || scenario === "turn-env-change"
+        ? "old-model"
+        : "target-model";
+    const extraOptions = scenario === "turn-env-change" ? { envVars: { FIXTURE_ENV: "changed" } } : {};
+    await startTurn("bb-turn", nextModel, extraOptions);
+    if (scenario === "turn-model-switch") {
+      // Wait for the first turn to settle, then a second turn with the
+      // already-applied model must not re-apply it.
+      await waitForTurnCompleted("bb-turn");
+      await startTurn("bb-turn", "target-model", {});
+    }
+    await release(started);
   } else {
     const response = await call("thread/resume", {
       ...construction("bb-resume"),

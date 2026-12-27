@@ -109,3 +109,86 @@ test("two plain starts in one cwd create independent sessions without registry r
   assert.equal(trace.filter((entry) => entry.method === "session/new").length, 2);
   assert.deepEqual(trace.filter((entry) => entry.method === "session/load"), []);
 });
+
+function sessionReplaced(messages) {
+  return messages.filter((message) => message.method === "session/replaced");
+}
+
+function promptSessionIds(trace) {
+  return trace.filter((entry) => entry.method === "session/prompt").map((entry) => entry.params.sessionId);
+}
+
+test("a changed turn model is applied through set_config_option on the live session", async (t) => {
+  const { messages, trace } = await runScenario(t, "turn-model-switch");
+  const setCalls = trace.filter((entry) => entry.method === "session/set_config_option");
+  assert.equal(setCalls.length, 1);
+  assert.equal(setCalls[0].params.configId, "model");
+  assert.equal(setCalls[0].params.value, "target-model");
+  assert.equal(trace.filter((entry) => entry.method === "session/load").length, 0);
+  assert.equal(trace.filter((entry) => entry.method === "session/new").length, 1);
+  assert.equal(sessionReplaced(messages).length, 0);
+  const promptSessions = promptSessionIds(trace);
+  assert.equal(promptSessions.length, 2);
+  assert.equal(promptSessions[0], promptSessions[1]);
+  assert.match(promptSessions[0], /^new-acp-/);
+  const secondStart = response(messages, 2);
+  assert.equal(secondStart.error, undefined);
+});
+
+test("a provider/model selector resolves to the agent's [provider, model] option value", async (t) => {
+  const { messages, trace } = await runScenario(t, "turn-model-pair");
+  const setCalls = trace.filter((entry) => entry.method === "session/set_config_option");
+  assert.ok(setCalls.some((entry) =>
+    entry.params.value === JSON.stringify(["fixture", "target-model"])
+  ), JSON.stringify(setCalls));
+  assert.equal(sessionReplaced(messages).length, 0);
+  assert.equal(response(messages, 2).error, undefined);
+});
+
+test("an unchanged turn selection sends the prompt without config calls or rebuilds", async (t) => {
+  const { messages, trace } = await runScenario(t, "turn-unchanged");
+  assert.deepEqual(trace.filter((entry) => entry.method === "session/set_config_option"), []);
+  assert.equal(trace.filter((entry) => entry.method === "session/load").length, 0);
+  assert.equal(sessionReplaced(messages).length, 0);
+  assert.equal(response(messages, 2).error, undefined);
+});
+
+test("a failed config option update falls back to a session rebuild", async (t) => {
+  const { messages, trace } = await runScenario(t, "config-fail");
+  assert.ok(trace.filter((entry) => entry.method === "session/set_config_option").length >= 1);
+  const replacements = sessionReplaced(messages);
+  assert.equal(replacements.length, 1);
+  assert.equal(replacements[0].params.threadId, "bb-turn");
+  assert.equal(replacements[0].params.contextLost, false);
+  assert.equal(response(messages, 2).error, undefined);
+  // The rebuilt session resumes the previous provider session id.
+  const loads = trace.filter((entry) => entry.method === "session/load");
+  assert.equal(loads.length, 1);
+  assert.equal(promptSessionIds(trace).length, 1);
+});
+
+test("a model change without a model config option rebuilds the session", async (t) => {
+  const { messages, trace } = await runScenario(t, "turn-model-rebuild");
+  assert.deepEqual(trace.filter((entry) => entry.method === "session/set_config_option"), []);
+  assert.equal(sessionReplaced(messages).length, 1);
+  assert.equal(trace.filter((entry) => entry.method === "session/load").length, 1);
+  assert.equal(response(messages, 2).error, undefined);
+});
+
+test("an env change with an unchanged selection rebuilds the session without config calls", async (t) => {
+  const { messages, trace } = await runScenario(t, "turn-env-change");
+  assert.deepEqual(trace.filter((entry) => entry.method === "session/set_config_option"), []);
+  assert.equal(sessionReplaced(messages).length, 1);
+  assert.equal(trace.filter((entry) => entry.method === "session/load").length, 1);
+  assert.equal(response(messages, 2).error, undefined);
+});
+
+test("a rebuild without session/load reports provider context loss", async (t) => {
+  const { messages, trace } = await runScenario(t, "turn-model-rebuild-noload");
+  const replacements = sessionReplaced(messages);
+  assert.equal(replacements.length, 1);
+  assert.equal(replacements[0].params.contextLost, true);
+  assert.equal(trace.filter((entry) => entry.method === "session/load").length, 0);
+  assert.equal(trace.filter((entry) => entry.method === "session/new").length, 2);
+  assert.equal(response(messages, 2).error, undefined);
+});
